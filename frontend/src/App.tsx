@@ -1,23 +1,26 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity, ArrowRight, Bot, Boxes, Check, ChevronDown, CircleDot,
-  Command, GitBranch, LayoutDashboard, LoaderCircle, Network, Plus,
+  Command, GitBranch, LayoutDashboard, LoaderCircle, MessageSquare, Network, Plus,
   RefreshCw, X,
 } from 'lucide-react';
 import { api } from './api';
-import type { Agent, Capability, CardLogEntry, GraphEvent, ProviderStatus, RolodexEntry, SkillSummary, Task, UsageSummary } from './types';
+import type { Agent, Capability, CardLogEntry, GraphEvent, ProviderStatus, QuestionAnswer, RolodexEntry, SkillSummary, Task, TaskStatus, UsageSummary } from './types';
+import IntakeWorkspace from './components/IntakeWorkspace';
 import LiveGraph from './components/LiveGraph';
 import CardTerminal from './components/CardTerminal';
 import KanbanBoard from './components/KanbanBoard';
 import ContainerRegistry from './components/ContainerRegistry';
+import TaskDetailModal from './components/TaskDetailModal';
 
-type View = 'overview' | 'graph' | 'tasks' | 'agents';
+type View = 'intake' | 'tasks' | 'graph' | 'overview' | 'agents';
 type GraphTab = 'split' | 'graph' | 'terminal';
 
 const navigation: { id: View; label: string; icon: typeof Network }[] = [
-  { id: 'overview', label: 'Overview', icon: LayoutDashboard },
-  { id: 'graph', label: 'Live graph', icon: Network },
+  { id: 'intake', label: 'Intake', icon: MessageSquare },
   { id: 'tasks', label: 'Task board', icon: Boxes },
+  { id: 'graph', label: 'Live graph', icon: Network },
+  { id: 'overview', label: 'Overview', icon: LayoutDashboard },
   { id: 'agents', label: 'Registry', icon: Bot },
 ];
 function mergeEvents(existing: GraphEvent[], incoming: GraphEvent[]) {
@@ -27,7 +30,7 @@ function mergeEvents(existing: GraphEvent[], incoming: GraphEvent[]) {
 }
 
 function App() {
-  const [view, setView] = useState<View>('overview');
+  const [view, setView] = useState<View>('intake');
   const [tasks, setTasks] = useState<Task[]>([]);
   const [agents, setAgents] = useState<Agent[]>([]);
   const [capabilities, setCapabilities] = useState<Capability[]>([]);
@@ -40,6 +43,7 @@ function App() {
   const [cardLogs, setCardLogs] = useState<CardLogEntry[]>([]);
   const [runId, setRunId] = useState('');
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
+  const [detailTaskId, setDetailTaskId] = useState<string | null>(null);
   const didAutoSelectRunRef = useRef(false);
   const [graphTab, setGraphTab] = useState<GraphTab>('split');
   const [selectedNode, setSelectedNode] = useState<string | null>(null);
@@ -166,16 +170,53 @@ function App() {
     };
   }, [runId, activeTaskId, activeTaskRunId, refresh]);
 
-  const act = async (operation: () => Promise<unknown>) => {
+  const act = async (operation: () => Promise<unknown>, rethrow = false) => {
     try { setError(''); await operation(); await refresh(); }
-    catch (err) { setError(err instanceof Error ? err.message : 'Request failed.'); }
+    catch (err) {
+      setError(err instanceof Error ? err.message : 'Request failed.');
+      if (rethrow) throw err;
+    }
+  };
+  const handleMoveTask = async (id: string, status: TaskStatus, rethrow = false) => {
+    try {
+      setError('');
+      const updated = await api.updateTask(id, status);
+      if ((status === 'Planning' || status === 'Running') && updated.run_id) {
+        setSelectedTaskId(updated.task_id);
+        setRunId(updated.run_id);
+      }
+      await refresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Request failed.');
+      if (rethrow) throw err;
+    }
+  };
+  const handleGroomTask = async (id: string, rethrow = false) => {
+    await act(() => api.groomTask(id), rethrow);
+  };
+  const handleClarifyTask = async (
+    id: string,
+    payload: string | { answer?: string; question_answers?: QuestionAnswer[]; note?: string },
+  ) => {
+    await act(() => api.clarifyTask(id, payload), true);
+  };
+  const handlePatchTask = async (
+    id: string,
+    changes: Partial<{ title: string; description: string; status: TaskStatus; auto_promote: boolean }>,
+  ) => {
+    await act(() => api.patchTask(id, changes), true);
   };
   const submit = async (autoStart: boolean) => {
     if (!title.trim() || !description.trim()) return;
     setBusy(true);
     try {
       setError('');
-      const task = await api.createTask(title.trim(), description.trim(), autoStart);
+      let autoPromote = true;
+      try {
+        const saved = window.localStorage.getItem('dagger.intake.auto_promote');
+        if (saved !== null) autoPromote = saved === 'true';
+      } catch { /* ignore */ }
+      const task = await api.createTask(title.trim(), description.trim(), autoStart, { autoPromote });
       setModal(false); setTitle(''); setDescription('');
       setSelectedTaskId(task.task_id);
       setRunId(task.run_id ?? '');
@@ -198,12 +239,27 @@ function App() {
     setView('graph');
   };
   const runs = tasks.filter(task => task.run_id);
+  const needsClarificationCount = tasks.filter(
+    task => task.status === 'Backlog' && task.readiness === 'needs_clarification',
+  ).length;
 
   return <div className="app-shell">
-    <aside className="sidebar"><div className="brand"><div className="brand-mark"><Command size={19} /></div><div><strong>DAGGER</strong><span>AGENT CONTROL PLANE</span></div></div><div className="workspace"><div className="workspace-icon">D</div><div><strong>Workspace</strong><span>Local environment</span></div><ChevronDown size={15} /></div><div className="nav-caption">WORKSPACE</div><nav aria-label="Main navigation">{navigation.map(item => <button key={item.id} className={`nav-item ${view === item.id ? 'selected' : ''}`} onClick={() => setView(item.id)}><item.icon size={17} />{item.label}{item.id === 'tasks' && <span className="nav-count">{tasks.length}</span>}</button>)}</nav><div className="sidebar-bottom"><div className="sidebar-status"><span className={`status-dot ${connected ? 'green' : 'muted'}`} /><div><strong>{connected ? 'Live updates connected' : 'Live updates offline'}</strong><span>{runId ? 'Graph event stream' : 'Select a run to connect'}</span></div></div><div className="sidebar-version">DAGGER <span>LOCAL FIRST · v0.1</span></div></div></aside>
+    <aside className="sidebar"><div className="brand"><div className="brand-mark"><Command size={19} /></div><div><strong>DAGGER</strong><span>AGENT CONTROL PLANE</span></div></div><div className="workspace"><div className="workspace-icon">D</div><div><strong>Workspace</strong><span>Local environment</span></div><ChevronDown size={15} /></div><div className="nav-caption">WORKSPACE</div><nav aria-label="Main navigation">{navigation.map(item => <button key={item.id} className={`nav-item ${view === item.id ? 'selected' : ''}`} onClick={() => setView(item.id)}><item.icon size={17} />{item.label}{item.id === 'intake' && needsClarificationCount > 0 && <span className="nav-count nav-count-warn">{needsClarificationCount}</span>}{item.id === 'tasks' && <span className="nav-count">{tasks.length}</span>}</button>)}</nav><div className="sidebar-bottom"><div className="sidebar-status"><span className={`status-dot ${connected ? 'green' : 'muted'}`} /><div><strong>{connected ? 'Live updates connected' : 'Live updates offline'}</strong><span>{runId ? 'Graph event stream' : 'Select a run to connect'}</span></div></div><div className="sidebar-version">DAGGER <span>LOCAL FIRST · v0.1</span></div></div></aside>
     <main className="main"><header className="topbar"><div className="breadcrumb">Workspace <span>/</span> <strong>{navigation.find(item => item.id === view)?.label}</strong></div><div className="top-actions"><span className="live"><span className={`status-dot ${connected ? 'green' : 'muted'}`} /> {connected ? 'LIVE' : 'OFFLINE'}</span><button className="icon-button" title="Refresh" aria-label="Refresh" onClick={() => void refresh()}><RefreshCw size={16} /></button><div className="avatar">D</div></div></header>
       <div className="content">{error && <div className="error-banner" role="alert">{error}<button aria-label="Dismiss error" onClick={() => setError('')}><X size={15} /></button></div>}
-        <div className="page-heading"><div><div className="eyebrow"><span className="status-dot green" /> YOUR CONTROL PLANE</div><h1>{view === 'overview' ? 'Mission control' : view === 'graph' ? 'Live graph' : view === 'tasks' ? 'Task board' : 'Agent registry'}</h1><p>{view === 'overview' ? 'Your agents, tasks, and workflows at a glance.' : view === 'graph' ? 'See how your agents work together in real time.' : view === 'tasks' ? 'Track and manage work across your agents.' : 'Discover available agents and endpoint capabilities.'}</p></div><button className="primary-button" onClick={() => setModal(true)}><Plus size={16} /> New task</button></div>
+        <div className="page-heading"><div><div className="eyebrow"><span className="status-dot green" /> YOUR CONTROL PLANE</div><h1>{view === 'intake' ? 'Conversational intake' : view === 'overview' ? 'Mission control' : view === 'graph' ? 'Live graph' : view === 'tasks' ? 'Task board' : 'Agent registry'}</h1><p>{view === 'intake' ? 'Scope ideas with /grillme discovery, attach files, and promote ready tasks into Planning.' : view === 'overview' ? 'Your agents, tasks, and workflows at a glance.' : view === 'graph' ? 'See how your agents work together in real time.' : view === 'tasks' ? 'Track and manage work across your agents.' : 'Discover available agents and endpoint capabilities.'}</p></div><button className="primary-button" onClick={() => setModal(true)}><Plus size={16} /> New task</button></div>
+        {view === 'intake' && (
+          <IntakeWorkspace
+            tasks={tasks}
+            onRefresh={refresh}
+            onMove={handleMoveTask}
+            onGroom={handleGroomTask}
+            onClarify={handleClarifyTask}
+            onOpenRegistry={() => setView('agents')}
+            onOpenBoard={() => setView('tasks')}
+            onOpenTaskActivity={openTaskActivity}
+          />
+        )}
         {view === 'overview' && <><div className="stats-grid"><Stat icon={Bot} label="TOTAL AGENTS" value={agents.length} note="Configured agents" /><Stat icon={Activity} label="RUNNING TASKS" value={tasks.filter(task => task.status === 'Running').length} note="Currently in progress" /><Stat icon={Check} label="COMPLETED" value={tasks.filter(task => task.status === 'Done').length} note="Tasks finished" /><Stat icon={GitBranch} label="GRAPH EVENTS" value={events.length} note="In selected run" /></div><div className="panel graph-panel"><GraphHeader runs={runs} runId={runId} onRun={selectRun} connected={connected} /><LiveGraph events={events} selected={selectedNode} onSelect={setSelectedNode} /></div><div className="panel recent-panel"><div className="panel-header"><div><h2>Recent tasks</h2><p>The latest work in your workspace</p></div><button className="text-button" onClick={() => setView('tasks')}>View all <ArrowRight size={14} /></button></div>{tasks.length ? <div className="recent-list">{tasks.slice(0, 5).map(task => <div className="recent-row recent-row-clickable" key={task.task_id} onClick={() => openTaskActivity(task)}><div className="recent-icon"><CircleDot size={16} /></div><div className="recent-title"><strong>{task.title}</strong><span>{task.description}</span></div><span className="task-status">{task.status}</span></div>)}</div> : <div className="empty-line">No tasks yet. Create a task to get started.</div>}</div></>}
         {view === 'graph' && (
           <div className="panel graph-panel full-graph">
@@ -218,7 +274,7 @@ function App() {
             )}
           </div>
         )}
-        {view === 'tasks' && <><div className="board-intro"><span>{tasks.length} total tasks</span><span>Drag a card or use its menu to update status</span></div><KanbanBoard tasks={tasks} selectedTaskId={selectedTaskId} onSelectTask={openTaskActivity} onMove={(id, status) => void act(() => api.updateTask(id, status))} onApprove={id => void act(() => api.approve(id))} /></>}
+        {view === 'tasks' && <><div className="board-intro"><span>{tasks.length} total tasks</span><span>Drag a card handle or use its menu to update status · Click a card for details</span></div><KanbanBoard tasks={tasks} selectedTaskId={selectedTaskId} onSelectTask={openTaskActivity} onOpenDetail={task => setDetailTaskId(task.task_id)} onMove={(id, status) => void handleMoveTask(id, status)} onApprove={id => void act(() => api.approve(id))} onGroom={handleGroomTask} onClarify={handleClarifyTask} /></>}
         {view === 'agents' && (
           <ContainerRegistry
             agents={agents}
@@ -234,6 +290,19 @@ function App() {
         )}
       </div></main>
     {modal && <div className="modal-backdrop" onMouseDown={event => { if (event.target === event.currentTarget && !busy) setModal(false); }}><div className="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title"><div className="modal-heading"><div><h2 id="modal-title">Create a task</h2><p>Give your agents something to work on.</p></div><button className="icon-button" aria-label="Close" onClick={() => setModal(false)} disabled={busy}><X size={17} /></button></div><form onSubmit={event => { event.preventDefault(); void submit(false); }}><label htmlFor="task-title">Title</label><input id="task-title" value={title} onChange={event => setTitle(event.target.value)} placeholder="e.g. Research authentication options" required autoFocus /><label htmlFor="task-description">Description</label><textarea id="task-description" value={description} onChange={event => setDescription(event.target.value)} placeholder="Describe what you'd like your agents to do..." rows={5} required /><div className="modal-actions"><button type="button" className="secondary-button" onClick={() => setModal(false)} disabled={busy}>Cancel</button><button type="submit" className="secondary-button" disabled={busy || !title.trim() || !description.trim()}>Add to board</button><button type="button" className="primary-button" disabled={busy || !title.trim() || !description.trim()} onClick={() => void submit(true)}>{busy && <LoaderCircle size={15} className="spin" />} Create &amp; run</button></div></form></div></div>}
+    <TaskDetailModal
+      task={tasks.find(t => t.task_id === detailTaskId) ?? null}
+      onClose={() => setDetailTaskId(null)}
+      onPatchTask={handlePatchTask}
+      onMove={(id, status) => handleMoveTask(id, status, true)}
+      onGroom={id => handleGroomTask(id, true)}
+      onClarify={handleClarifyTask}
+      onApprove={id => act(() => api.approve(id), true)}
+      onOpenActivity={task => {
+        setDetailTaskId(null);
+        openTaskActivity(task);
+      }}
+    />
   </div>;
 }
 

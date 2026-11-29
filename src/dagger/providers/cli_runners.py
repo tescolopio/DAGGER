@@ -109,7 +109,7 @@ class _CliRunner(BaseProvider):
                             stdout=asyncio.subprocess.PIPE,
                             stderr=asyncio.subprocess.PIPE,
                             env=env,
-                            cwd=task.worktree_path or None,
+                            cwd=str(task.worktree_path) if getattr(task, "worktree_path", None) else None,
                         )
                     except OSError as exc:
                         raise ProviderError(f"Could not start {self.executable}: {exc}") from exc
@@ -246,6 +246,8 @@ class ClaudeCliRunner(_CliRunner):
             if suffixes:
                 denied += [mcp.CODESCALPEL_TOOL_PREFIX + s for s in mcp.mutating_suffixes()]
             args += ["--disallowedTools", ",".join(denied)]
+        else:
+            args += ["--permission-mode", "acceptEdits"]
         return args
 
     def parse(self, stdout, output):
@@ -561,9 +563,9 @@ class AgyCliRunner(_CliRunner):
         if not is_swarm:
             args += ["--disable-slash-commands"]
         # agy has no per-run MCP or per-tool flags: Code Scalpel comes from the user-level
-        # `agy mcp add codescalpel ...` registration, and plan mode is the read-only enforcement.
-        if mcp.is_read_only_tools(container.allowed_tools):
-            args += ["--mode", "plan"]
+        # `agy mcp add codescalpel ...` registration.
+        if not mcp.is_read_only_tools(container.allowed_tools):
+            args += ["--dangerously-skip-permissions"]
         return args
 
     def parse(self, stdout, output):
@@ -601,7 +603,7 @@ class AgyCliRunner(_CliRunner):
                     stdin=asyncio.subprocess.DEVNULL,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
-                    cwd=task.worktree_path or None,
+                    cwd=str(task.worktree_path) if getattr(task, "worktree_path", None) else None,
                     env=env,
                 )
                 assert process.stdout is not None

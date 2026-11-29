@@ -976,10 +976,10 @@ def test_agy_cli_runner_model_and_effort_normalization():
         args = runner.arguments(container, "check", None)
         assert "--effort" not in args
         assert args == [
-            "agy", "-p", "check", "--model", expected_model, "--disable-slash-commands"
+            "agy", "-p", "check", "--model", expected_model, "--disable-slash-commands", "--dangerously-skip-permissions"
         ], f"Failed for {raw_model}: {args}"
 
-    # Read-only container enforces --mode plan and never passes --effort.
+    # Read-only container omits --mode plan, --dangerously-skip-permissions, and --effort.
     ro_container = AgentContainer(
         name="agy_ro",
         role="repo_auditor",
@@ -989,8 +989,10 @@ def test_agy_cli_runner_model_and_effort_normalization():
     )
     ro_args = runner.arguments(ro_container, "audit", None)
     assert ro_args == [
-        "agy", "-p", "audit", "--model", "gemini-4-neon-high", "--disable-slash-commands", "--mode", "plan"
+        "agy", "-p", "audit", "--model", "gemini-4-neon-high", "--disable-slash-commands"
     ]
+    assert "--mode" not in ro_args
+    assert "--dangerously-skip-permissions" not in ro_args
 
     # Swarm container keeps slash commands enabled for `/swarm` and omits --effort.
     swarm_container = AgentContainer(
@@ -1006,7 +1008,7 @@ def test_agy_cli_runner_model_and_effort_normalization():
     assert "--disable-slash-commands" not in swarm_args
     assert swarm_args[0:2] == ["agy", "-p"]
     assert swarm_args[2].startswith("/swarm ")
-    assert swarm_args[3:] == ["--model", "gemini-4-neon-high"]
+    assert swarm_args[3:] == ["--model", "gemini-4-neon-high", "--dangerously-skip-permissions"]
 
 
 async def test_generator_seeds_valid_agy_model_effort_strings(tmp_path):
@@ -1150,3 +1152,549 @@ async def test_orchestrator_excludes_tavily_and_unavailable_discovered_models(tm
             await orch._run_provider(valid_gemini, env)
         assert called == ["repo_auditor_gemini"]
 
+
+def test_cli_runners_write_vs_read_only_permission_flags(tmp_path):
+    from dagger.providers.cli_runners import (
+        AgyCliRunner,
+        ClaudeCliRunner,
+        CodexCliRunner,
+        CopilotCliRunner,
+    )
+    from dagger.schema import AgentContainer
+
+    write_container = AgentContainer(
+        name="coder_write",
+        role="coder",
+        provider="claude",
+        model="claude-sonnet-4-6",
+        allowed_tools=["read", "write"],
+    )
+    ro_container = AgentContainer(
+        name="auditor_ro",
+        role="auditor",
+        provider="claude",
+        model="claude-sonnet-4-6",
+        allowed_tools=["read", "search"],
+    )
+    out = tmp_path / "out.txt"
+
+    claude = ClaudeCliRunner()
+    claude_write_args = claude.arguments(write_container, "edit file", out)
+    assert "--permission-mode" in claude_write_args
+    assert "acceptEdits" in claude_write_args
+    assert "--disallowedTools" not in claude_write_args
+
+    claude_ro_args = claude.arguments(ro_container, "audit", out)
+    assert "--permission-mode" not in claude_ro_args
+    assert "--disallowedTools" in claude_ro_args
+
+    agy = AgyCliRunner()
+    agy_write_args = agy.arguments(write_container, "edit file", out)
+    assert "--dangerously-skip-permissions" in agy_write_args
+    assert "--mode" not in agy_write_args
+
+    agy_ro_args = agy.arguments(ro_container, "audit", out)
+    assert "--mode" not in agy_ro_args
+    assert "--dangerously-skip-permissions" not in agy_ro_args
+
+    codex = CodexCliRunner()
+    assert "workspace-write" in codex.arguments(write_container, "edit file", out)
+    assert "read-only" in codex.arguments(ro_container, "audit", out)
+
+    copilot = CopilotCliRunner()
+    copilot_write_args = copilot.arguments(write_container, "edit file", out)
+    assert "--allow-tool" in copilot_write_args
+    assert "write" in copilot_write_args
+    assert "--deny-tool" not in copilot_write_args
+
+    copilot_ro_args = copilot.arguments(ro_container, "audit", out)
+    assert "--deny-tool" in copilot_ro_args
+    assert "write" in copilot_ro_args
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_work_missing_artifact_failover(tmp_path):
+    from unittest.mock import AsyncMock
+    from dagger.agents.orchestrator import Orchestrator
+    from dagger.db import DatabaseManager
+    from dagger.schema import AgentContainer, DefinitionOfDone, MilestoneTask
+
+    db = DatabaseManager(tmp_path / "dag.db")
+    await db.initialize()
+    primary = AgentContainer(
+        container_id="coder_primary",
+        name="coder_primary",
+        role="coder",
+        provider="claude",
+        model="claude-sonnet-4-6",
+        allowed_tools=["read", "write"],
+        active=True,
+    )
+    fallback = AgentContainer(
+        container_id="tdd_engineer_codex",
+        name="tdd_engineer_codex",
+        role="coder",
+        provider="codex",
+        model="gpt-5.4",
+        allowed_tools=["read", "write"],
+        active=True,
+    )
+    await db.upsert_container(primary)
+    await db.upsert_container(fallback)
+
+    orch = Orchestrator(db, None, None, worktree_path=tmp_path, bus_path=tmp_path / "bus")
+    orch._emit = AsyncMock()
+    orch._update_milestone = AsyncMock()
+    orch.select = AsyncMock(return_value=primary)
+
+    calls: list[str] = []
+
+    async def fake_run_provider(container, envelope):
+        calls.append(container.container_id)
+        if container.container_id == "coder_primary":
+            return "write tools are disabled in this session"
+        (tmp_path / "created.txt").write_text("ok", encoding="utf-8")
+        return "created created.txt"
+
+    orch._run_provider = fake_run_provider
+    milestone = MilestoneTask(
+        milestone_id="m1",
+        title="Create file",
+        description="Create created.txt",
+        dod=DefinitionOfDone(acceptance_criteria=[], expected_artifacts=["created.txt"]),
+    )
+    state = {
+        "run_id": "run-1",
+        "kanban_id": "k-1",
+        "task": {**milestone.model_dump(mode="json"), "_hop_count": 0},
+    }
+    result = await orch._work(state)
+    assert result == "created created.txt"
+    assert len(calls) == 2
+    assert calls[0] == "coder_primary"
+    assert calls[1] != "coder_primary"
+    assert (tmp_path / "created.txt").exists()
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_read_only_auditor_never_fails_over_to_write_container(tmp_path):
+    from unittest.mock import AsyncMock
+    from dagger.agents.orchestrator import Orchestrator
+    from dagger.db import DatabaseManager
+    from dagger.schema import AgentContainer, DefinitionOfDone, MilestoneTask
+
+    db = DatabaseManager(tmp_path / "dag.db")
+    await db.initialize()
+    auditor = AgentContainer(
+        container_id="auditor_ro",
+        name="auditor_ro",
+        role="auditor",
+        provider="claude",
+        model="claude-sonnet-4-6",
+        allowed_tools=["read", "search"],
+        active=True,
+    )
+    writer = AgentContainer(
+        container_id="coder_write",
+        name="coder_write",
+        role="coder",
+        provider="codex",
+        model="gpt-5.4",
+        allowed_tools=["read", "write"],
+        active=True,
+    )
+    await db.upsert_container(auditor)
+    await db.upsert_container(writer)
+
+    orch = Orchestrator(db, None, None, worktree_path=tmp_path, bus_path=tmp_path / "bus")
+    orch._emit = AsyncMock()
+    orch._update_milestone = AsyncMock()
+    orch.select = AsyncMock(return_value=auditor)
+
+    calls: list[str] = []
+
+    async def fake_run_provider(container, envelope):
+        calls.append(container.container_id)
+        return "write tools are disabled in read-only mode"
+
+    orch._run_provider = fake_run_provider
+    milestone = MilestoneTask(
+        milestone_id="m-ro",
+        title="Audit",
+        description="Audit repo",
+        dod=DefinitionOfDone(acceptance_criteria=[], expected_artifacts=["missing_report.md"]),
+    )
+    state = {
+        "run_id": "run-ro",
+        "kanban_id": "k-ro",
+        "task": {**milestone.model_dump(mode="json"), "_hop_count": 0},
+    }
+    result = await orch._work(state)
+    assert result == "write tools are disabled in read-only mode"
+    assert calls == ["auditor_ro"]
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_write_refusal_triggers_failover_even_if_artifact_exists(tmp_path):
+    from unittest.mock import AsyncMock
+    from dagger.agents.orchestrator import Orchestrator
+    from dagger.db import DatabaseManager
+    from dagger.schema import AgentContainer, DefinitionOfDone, MilestoneTask
+
+    (tmp_path / "existing.txt").write_text("old", encoding="utf-8")
+
+    db = DatabaseManager(tmp_path / "dag.db")
+    await db.initialize()
+    primary = AgentContainer(
+        container_id="coder_primary",
+        name="coder_primary",
+        role="coder",
+        provider="claude",
+        model="claude-sonnet-4-6",
+        allowed_tools=["read", "write"],
+        active=True,
+    )
+    fallback = AgentContainer(
+        container_id="coder_fallback",
+        name="coder_fallback",
+        role="coder",
+        provider="codex",
+        model="gpt-5.4",
+        allowed_tools=["read", "write"],
+        active=True,
+    )
+    await db.upsert_container(primary)
+    await db.upsert_container(fallback)
+
+    orch = Orchestrator(db, None, None, worktree_path=tmp_path, bus_path=tmp_path / "bus")
+    orch._emit = AsyncMock()
+    orch._update_milestone = AsyncMock()
+    orch.select = AsyncMock(return_value=primary)
+
+    calls: list[str] = []
+
+    async def fake_run_provider(container, envelope):
+        calls.append(container.container_id)
+        if container.container_id == "coder_primary":
+            return "cannot write to existing.txt because write tools are disabled"
+        return "updated existing.txt"
+
+    orch._run_provider = fake_run_provider
+    milestone = MilestoneTask(
+        milestone_id="m-refusal",
+        title="Update existing file",
+        description="Update existing.txt",
+        dod=DefinitionOfDone(acceptance_criteria=[], expected_artifacts=["existing.txt"]),
+    )
+    state = {
+        "run_id": "run-refusal",
+        "kanban_id": "k-refusal",
+        "task": {**milestone.model_dump(mode="json"), "_hop_count": 0},
+    }
+    result = await orch._work(state)
+    assert result == "updated existing.txt"
+    assert calls == ["coder_primary", "coder_fallback"]
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_failover_continues_after_provider_error(tmp_path):
+    from unittest.mock import AsyncMock
+    from dagger.agents.orchestrator import Orchestrator
+    from dagger.db import DatabaseManager
+    from dagger.providers.base import ProviderError
+    from dagger.schema import AgentContainer, DefinitionOfDone, MilestoneTask
+
+    db = DatabaseManager(tmp_path / "dag.db")
+    await db.initialize()
+    primary = AgentContainer(
+        container_id="coder_primary",
+        name="coder_primary",
+        role="coder",
+        provider="claude",
+        model="claude-sonnet-4-6",
+        allowed_tools=["read", "write"],
+        active=True,
+    )
+    fb1 = AgentContainer(
+        container_id="coder_fb1",
+        name="coder_fb1",
+        role="coder",
+        provider="codex",
+        model="gpt-5.4",
+        allowed_tools=["read", "write"],
+        active=True,
+    )
+    fb2 = AgentContainer(
+        container_id="coder_fb2",
+        name="coder_fb2",
+        role="coder",
+        provider="gemini",
+        model="gemini-2.5-pro",
+        allowed_tools=["read", "write"],
+        active=True,
+    )
+    await db.upsert_container(primary)
+    await db.upsert_container(fb1)
+    await db.upsert_container(fb2)
+
+    orch = Orchestrator(db, None, None, worktree_path=tmp_path, bus_path=tmp_path / "bus")
+    orch._emit = AsyncMock()
+    orch._update_milestone = AsyncMock()
+    orch.select = AsyncMock(return_value=primary)
+
+    calls: list[str] = []
+
+    async def fake_run_provider(container, envelope):
+        calls.append(container.container_id)
+        if container.container_id == "coder_primary":
+            return "write tools are disabled"
+        if container.container_id == "coder_fb1":
+            raise ProviderError("fb1 failed")
+        (tmp_path / "done.txt").write_text("ok", encoding="utf-8")
+        return "created done.txt"
+
+    orch._run_provider = fake_run_provider
+    milestone = MilestoneTask(
+        milestone_id="m-err",
+        title="Create done.txt",
+        description="Create done.txt",
+        dod=DefinitionOfDone(acceptance_criteria=[], expected_artifacts=["done.txt"]),
+    )
+    state = {
+        "run_id": "run-err",
+        "kanban_id": "k-err",
+        "task": {**milestone.model_dump(mode="json"), "_hop_count": 0},
+    }
+    result = await orch._work(state)
+    assert result == "created done.txt"
+    assert calls == ["coder_primary", "coder_fb1", "coder_fb2"]
+    assert (tmp_path / "done.txt").exists()
+
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_routes_artifact_milestone_to_write_capable_container(tmp_path):
+    from dagger.agents.orchestrator import Orchestrator
+    from dagger.agents.project_manager import ProjectManager
+    from dagger.db import DatabaseManager
+    from dagger.providers import ProviderRegistry
+    from dagger.schema import AgentContainer, DefinitionOfDone, MilestoneTask
+
+    async with DatabaseManager(tmp_path / "state.db") as db:
+        for existing in await db.list_containers():
+            await db.upsert_container(existing.model_copy(update={"active": False}))
+        # Give read-only auditor earlier alphabetical ID and matching skill so it would win without the filter.
+        ro_auditor = AgentContainer(
+            container_id="a_repo_auditor_agy",
+            name="Repo Auditor",
+            role="repo_auditor",
+            provider="agy",
+            model="gemini-4-neon-high",
+            cost_tier="flat_subscription",
+            strengths=["review", "analysis", "coding"],
+            allowed_tools=["read", "search"],
+            active=True,
+        )
+        writer = AgentContainer(
+            container_id="z_agy_swarm_squad",
+            name="Agy Swarm Squad",
+            role="swarm_squad",
+            provider="agy",
+            model="gemini-4-neon-high",
+            cost_tier="flat_subscription",
+            strengths=[],
+            allowed_tools=["read", "search", "write", "edit"],
+            active=True,
+        )
+        await db.upsert_container(ro_auditor)
+        await db.upsert_container(writer)
+        pm = ProjectManager(planner=lambda _: "{}", workspace=tmp_path)
+        orch = Orchestrator(db, ProviderRegistry(defaults=False), pm, worktree_path=tmp_path, bus_path=tmp_path / "bus")
+
+        # 1. expected_artifacts routes to write-capable container
+        m_art = MilestoneTask(
+            milestone_id="m-art",
+            title="Write report",
+            description="Write report.md",
+            required_skills=["coding"],
+            dod=DefinitionOfDone(acceptance_criteria=[], expected_artifacts=["report.md"]),
+        )
+        assert (await orch.select(m_art)).container_id == "z_agy_swarm_squad"
+
+        # 2. allowed_write_paths-only routes to write-capable container
+        m_write_path = MilestoneTask(
+            milestone_id="m-wp",
+            title="Edit file",
+            description="Edit app.py",
+            required_skills=["coding"],
+            allowed_write_paths=["app.py"],
+            dod=DefinitionOfDone(acceptance_criteria=[]),
+        )
+        assert (await orch.select(m_write_path)).container_id == "z_agy_swarm_squad"
+
+        # 3. Graceful fallback when no write-capable container is active
+        await db.upsert_container(writer.model_copy(update={"active": False}))
+        assert (await orch.select(m_art)).container_id == "a_repo_auditor_agy"
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_failover_on_empty_output_and_real_run_provider(tmp_path):
+    from dagger.agents.orchestrator import Orchestrator
+    from dagger.agents.project_manager import ProjectManager
+    from dagger.db import DatabaseManager
+    from dagger.providers import BaseProvider, ProviderError, ProviderRegistry
+    from dagger.schema import AgentContainer, DefinitionOfDone, MilestoneTask
+
+    async with DatabaseManager(tmp_path / "state.db") as db:
+        for existing in await db.list_containers():
+            await db.upsert_container(existing.model_copy(update={"active": False}))
+        ro_auditor = AgentContainer(
+            container_id="a_ro_auditor",
+            name="RO Auditor",
+            role="repo_auditor",
+            provider="gemini",
+            model="gemini-4-neon-high",
+            cost_tier="flat_subscription",
+            allowed_tools=["read", "search"],
+            active=True,
+        )
+        primary = AgentContainer(
+            container_id="b_agy_primary",
+            name="Agy Primary",
+            role="coder",
+            provider="agy",
+            model="gemini-4-neon-high",
+            cost_tier="flat_subscription",
+            allowed_tools=["read", "write"],
+            active=True,
+        )
+        fb_fail = AgentContainer(
+            container_id="c_fb_fail",
+            name="FB Fail",
+            role="coder",
+            provider="codex",
+            model="gpt-5.4",
+            cost_tier="flat_subscription",
+            allowed_tools=["read", "write"],
+            active=True,
+        )
+        fb_ok = AgentContainer(
+            container_id="d_fb_ok",
+            name="FB OK",
+            role="coder",
+            provider="claude",
+            model="claude-sonnet-4-6",
+            cost_tier="flat_subscription",
+            allowed_tools=["read", "write"],
+            active=True,
+        )
+        for c in (ro_auditor, primary, fb_fail, fb_ok):
+            await db.upsert_container(c)
+
+        calls: list[str] = []
+
+        class _FakeProvider(BaseProvider):
+            async def run(self, container, task, **_kwargs):
+                calls.append(container.container_id)
+                if container.container_id == "b_agy_primary":
+                    return ""  # empty output, no artifact created
+                if container.container_id == "c_fb_fail":
+                    raise ProviderError("rate limited")
+                (tmp_path / "out.md").write_text("ok\n", encoding="utf-8")
+                return "created out.md"
+
+        registry = ProviderRegistry(defaults=False)
+        for pname in ("agy", "codex", "claude", "gemini"):
+            registry.register(pname, _FakeProvider(pname))
+
+        pm = ProjectManager(planner=lambda _: "{}", workspace=tmp_path)
+        orch = Orchestrator(db, registry, pm, worktree_path=tmp_path, bus_path=tmp_path / "bus")
+
+        async def _noop(*_args, **_kwargs):
+            return None
+
+        orch._emit = _noop
+        orch._update_milestone = _noop
+
+        milestone = MilestoneTask(
+            milestone_id="m-empty",
+            title="Create out.md",
+            description="Create out.md",
+            dod=DefinitionOfDone(acceptance_criteria=[], expected_artifacts=["out.md"]),
+        )
+        state = {
+            "run_id": "run-empty",
+            "kanban_id": "k-empty",
+            "task": {**milestone.model_dump(mode="json"), "_hop_count": 0},
+        }
+        result = await orch._work(state)
+        assert result == "created out.md"
+        # Never retried b_agy_primary and never routed to a_ro_auditor
+        assert calls == ["b_agy_primary", "c_fb_fail", "d_fb_ok"]
+        assert (tmp_path / "out.md").exists()
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_failover_on_jetski_no_output_produced(tmp_path):
+    from dagger.agents.orchestrator import Orchestrator
+    from dagger.agents.project_manager import ProjectManager
+    from dagger.db import DatabaseManager
+    from dagger.providers import ProviderError, ProviderRegistry
+    from dagger.schema import AgentContainer, DefinitionOfDone, MilestoneTask
+
+    async with DatabaseManager(tmp_path / "state.db") as db:
+        primary = AgentContainer(
+            container_id="agy_primary",
+            name="Agy Primary",
+            role="coder",
+            provider="agy",
+            model="gemini-4-neon-high",
+            cost_tier="flat_subscription",
+            allowed_tools=["read", "write"],
+            active=True,
+        )
+        fallback = AgentContainer(
+            container_id="coder_fb",
+            name="Coder Fallback",
+            role="coder",
+            provider="claude",
+            model="claude-sonnet-4-6",
+            cost_tier="flat_subscription",
+            allowed_tools=["read", "write"],
+            active=True,
+        )
+        await db.upsert_container(primary)
+        await db.upsert_container(fallback)
+        pm = ProjectManager(planner=lambda _: "{}", workspace=tmp_path)
+        orch = Orchestrator(db, ProviderRegistry(defaults=False), pm, worktree_path=tmp_path, bus_path=tmp_path / "bus")
+        calls: list[str] = []
+
+        async def fake_run_provider(container, envelope):
+            calls.append(container.container_id)
+            if container.container_id == "agy_primary":
+                raise ProviderError("agy failed (1): jetski: no output produced")
+            (tmp_path / "out.md").write_text("ok\n", encoding="utf-8")
+            return "created out.md"
+
+        orch._run_provider = fake_run_provider
+
+        async def _noop(*_args, **_kwargs):
+            return None
+
+        orch._emit = _noop
+        orch._update_milestone = _noop
+        milestone = MilestoneTask(
+            milestone_id="m-jetski",
+            title="Create out.md",
+            description="Create out.md",
+            dod=DefinitionOfDone(acceptance_criteria=[], expected_artifacts=["out.md"]),
+        )
+        state = {
+            "run_id": "run-jetski",
+            "kanban_id": "k-jetski",
+            "task": {**milestone.model_dump(mode="json"), "_hop_count": 0},
+        }
+        result = await orch._work(state)
+        assert result == "created out.md"
+        assert calls == ["agy_primary", "coder_fb"]
+        assert (tmp_path / "out.md").exists()

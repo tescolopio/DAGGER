@@ -312,7 +312,7 @@ def test_agy_cli_runner_arguments_and_parse():
     runner = AgyCliRunner()
     container = AgentContainer(name="fast_auditor_agy", role="fast_auditor", provider="agy", model="gemini-4-hydrogen")
     args = runner.arguments(container, "audit this", None)
-    assert args == ["agy", "-p", "audit this", "--model", "gemini-4-hydrogen-low", "--disable-slash-commands"]
+    assert args == ["agy", "-p", "audit this", "--model", "gemini-4-hydrogen-low", "--disable-slash-commands", "--dangerously-skip-permissions"]
     assert "--effort" not in args
     assert runner.parse("  ok  ", None) == "ok"
 
@@ -648,5 +648,76 @@ async def test_orchestrator_emits_dialogue_and_dod_command_card_logs(tmp_path):
         cmd_log = next(l for l in logs if l["channel"] == "command")
         assert "pytest -q" in cmd_log["text"]
         assert "exit=0" in cmd_log["text"]
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_agy_cli_runner_passes_cwd_from_worktree_path(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from dagger.providers.cli_runners import AgyCliRunner
+    from dagger.schema import AgentContainer
+
+    captured: dict = {}
+
+    class _FakeProc:
+        returncode = 0
+        stdout = None
+        stderr = None
+
+        async def communicate(self):
+            return b"ok\n", b""
+
+    async def fake_exec(*args, **kwargs):
+        captured["args"] = args
+        captured["cwd"] = kwargs.get("cwd")
+        return _FakeProc()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    runner = AgyCliRunner()
+    container = AgentContainer(
+        name="agy_worker",
+        role="coder",
+        provider="agy",
+        model="gemini-4-hydrogen-low",
+        allowed_tools=["read", "write"],
+    )
+    task = SimpleNamespace(prompt="do work", worktree_path=tmp_path)
+    out = await runner.run(container, task)
+    assert out == "ok"
+    assert captured["cwd"] == str(tmp_path)
+    assert "--dangerously-skip-permissions" in captured["args"]
+
+
+@pytest.mark.asyncio
+async def test_db_lazy_card_logs_without_connect(tmp_path):
+    from dagger.db import DatabaseManager
+
+    db = DatabaseManager(tmp_path / "lazy_logs.db")
+    try:
+        # Call append_card_log and list_card_logs prior to explicit connect()
+        row = await db.append_card_log(
+            {
+                "log_id": "log-lazy-1",
+                "kanban_id": "k-lazy",
+                "run_id": "r-lazy",
+                "node_id": "n1",
+                "provider": "system",
+                "channel": "system",
+                "text": "lazy init works",
+                "ts": "2026-11-29T00:00:00Z",
+            }
+        )
+        assert row["log_id"] == "log-lazy-1"
+
+        logs = await db.list_card_logs("k-lazy", run_id="r-lazy")
+        assert len(logs) == 1
+        assert logs[0]["text"] == "lazy init works"
+
+        conn = await db._get_connection()
+        cursor = await conn.execute("PRAGMA journal_mode;")
+        mode_row = await cursor.fetchone()
+        assert mode_row is not None
+        assert str(mode_row[0]).lower() == "wal"
     finally:
         await db.close()

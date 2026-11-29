@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import os
 from dataclasses import asdict, is_dataclass
@@ -16,7 +17,7 @@ from ..bus import EventBus, FileBus
 from ..graph import build_graph
 from ..mcp import WRITE_TOOLS as _WRITE_TOOLS, codescalpel_enabled, default_codescalpel_tools
 from ..providers import ProviderRateLimitError
-from ..schema import GraphEvent, KanbanTask, MilestoneTask, TaskEnvelope
+from ..schema import BacklogReview, GraphEvent, KanbanTask, MilestoneTask, TaskEnvelope
 
 _IGNORED_CONTEXT_DIRS = frozenset({
     ".git", ".hg", ".svn", ".venv", "venv", "node_modules", "__pycache__",
@@ -70,6 +71,29 @@ class Orchestrator:
             if task:
                 fields["updated_at"] = datetime.now(timezone.utc)
                 await self.db.upsert_task(task.model_copy(update=fields))
+
+    async def _surface_human_questions(self, kanban_id: str, questions: list[str]) -> None:
+        cleaned = [q.strip() for q in questions if isinstance(q, str) and q.strip()]
+        if not cleaned:
+            return
+        async with self._board_locks.setdefault(kanban_id, asyncio.Lock()):
+            task = await self.db.get_task(kanban_id)
+            if not task:
+                return
+            existing = task.backlog_review
+            review = (
+                existing.model_copy(deep=True)
+                if existing is not None
+                else BacklogReview(readiness="needs_clarification")
+            )
+            merged_questions = list(review.questions)
+            for q in cleaned:
+                if q not in merged_questions:
+                    merged_questions.append(q)
+            review.questions = merged_questions
+            await self.db.upsert_task(
+                task.model_copy(update={"backlog_review": review, "updated_at": datetime.now(timezone.utc)})
+            )
 
     async def _update_milestone(self, kanban_id: str, milestone_id: str, **fields: Any) -> None:
         async with self._board_locks.setdefault(kanban_id, asyncio.Lock()):
@@ -364,6 +388,12 @@ class Orchestrator:
         heavy_skills = {"coding", "patching", "architecture", "testing"}
         is_lightweight = bool(skills & lightweight_skills) and not (skills & heavy_skills)
 
+        target_paths = self._target_paths(milestone)
+        if not milestone.assigned_container_id and not is_lightweight and target_paths:
+            write_capable = [c for c in containers if not self._is_read_only_container(c)]
+            if write_capable:
+                containers = write_capable
+
         def is_lightweight_container(c) -> bool:
             model_name = (c.model or "").casefold()
             return c.cost_tier == "local_free" or "flash" in model_name or "hydrogen" in model_name
@@ -613,9 +643,94 @@ class Orchestrator:
         try:
             for path in target_paths:
                 self._resolve_worktree_target(path)
-            output = await self._run_provider(container, envelope)
+            try:
+                if "require_write_capable" in inspect.signature(self._run_provider).parameters:
+                    output = await self._run_provider(
+                        container,
+                        envelope,
+                        require_write_capable=bool(not read_only and target_paths),
+                    )
+                else:
+                    output = await self._run_provider(container, envelope)
+            except Exception as exc:
+                if (
+                    not read_only
+                    and target_paths
+                    and "jetski: no output produced" in str(exc).lower()
+                ):
+                    output = str(exc)
+                else:
+                    raise
             executed_container = getattr(self, "_last_executed_containers", {}).pop(envelope.task_id, container)
             await asyncio.to_thread(self._materialize_read_only_output, executed_container, milestone, output)
+            if not read_only and self._needs_write_capability_failover(milestone, output):
+                tried_ids = {container.container_id, executed_container.container_id}
+                available = await self.db.list_containers()
+                capabilities = await self.db.list_capabilities()
+                provider_models = await self._load_provider_models_by_provider()
+                write_candidates = [
+                    c for c in available
+                    if c.active
+                    and not self._is_read_only_container(c)
+                    and c.container_id not in tried_ids
+                    and self._is_container_model_eligible(c, capabilities, provider_models)
+                ][:2]
+                last_fallback_error: Exception | None = None
+                for fallback_container in write_candidates:
+                    if fallback_container.container_id in tried_ids:
+                        continue
+                    tried_ids.add(fallback_container.container_id)
+                    await self._emit(
+                        envelope.run_id,
+                        envelope.kanban_id,
+                        "FALLBACK",
+                        {
+                            "node": "container_worker_node",
+                            "provider": fallback_container.provider,
+                            "model": fallback_container.model,
+                            "container_id": fallback_container.container_id,
+                            "milestone_id": envelope.parent_task_id,
+                            "previous_container_id": executed_container.container_id,
+                        },
+                    )
+                    await self._update_milestone(
+                        state["kanban_id"],
+                        milestone.milestone_id,
+                        status="running",
+                        assigned_container_id=fallback_container.container_id,
+                    )
+                    fallback_envelope = envelope.model_copy(
+                        update={"container_id": fallback_container.container_id}
+                    )
+                    try:
+                        if "exclude_container_ids" in inspect.signature(self._run_provider).parameters:
+                            output = await self._run_provider(
+                                fallback_container,
+                                fallback_envelope,
+                                exclude_container_ids=set(tried_ids),
+                                require_write_capable=True,
+                            )
+                        else:
+                            output = await self._run_provider(fallback_container, fallback_envelope)
+                    except Exception as exc:
+                        last_fallback_error = exc
+                        continue
+                    executed_container = getattr(self, "_last_executed_containers", {}).pop(
+                        envelope.task_id, fallback_container
+                    )
+                    tried_ids.add(executed_container.container_id)
+                    await asyncio.to_thread(
+                        self._materialize_read_only_output, executed_container, milestone, output
+                    )
+                    if not self._needs_write_capability_failover(milestone, output):
+                        break
+                else:
+                    if last_fallback_error is not None and self._needs_write_capability_failover(milestone, output):
+                        raise last_fallback_error
+                    if self._needs_write_capability_failover(milestone, output):
+                        raise RuntimeError(
+                            f"Runner capability failure: expected artifacts {milestone.dod.expected_artifacts} missing"
+                        )
         except Exception as exc:
             getattr(self, "_last_executed_containers", {}).pop(envelope.task_id, None)
             await asyncio.to_thread(self._publish_result, name, {"task_id": envelope.task_id, "error": str(exc)})
@@ -626,6 +741,25 @@ class Orchestrator:
         await self._update_milestone(state["kanban_id"], milestone.milestone_id,
                                      status="completed", output_summary=output)
         return output
+
+    def _needs_write_capability_failover(self, milestone: MilestoneTask, output: str) -> bool:
+        """Return True when output indicates write tools were disabled or expected_artifacts are missing."""
+        lowered = (output or "").lower()
+        write_refusal_markers = (
+            "write tools are disabled",
+            "read-only mode",
+            "cannot write",
+            "unable to write",
+            "permission denied",
+            "edit tools are disabled",
+            "jetski: no output produced",
+        )
+        if any(m in lowered for m in write_refusal_markers):
+            return True
+        expected = [p for p in milestone.dod.expected_artifacts if isinstance(p, str) and p.strip()]
+        if not expected:
+            return False
+        return not any(self._resolve_worktree_target(p).exists() for p in expected)
 
     def _snapshot_worktree(self) -> dict[str, tuple[int, int]]:
         root = Path(self.worktree).resolve()
@@ -647,12 +781,19 @@ class Orchestrator:
         self.tmp.write(name, message)
         os.replace(self.tmp._path(name), self.outbox._path(name))
 
-    async def _run_provider(self, container, envelope) -> str:
+    async def _run_provider(
+        self,
+        container,
+        envelope,
+        *,
+        exclude_container_ids: set[str] | None = None,
+        require_write_capable: bool = False,
+    ) -> str:
         candidates = [container]
         available = await self.db.list_containers()
         capabilities = await self.db.list_capabilities()
         provider_models = await self._load_provider_models_by_provider()
-        seen_ids = {container.container_id}
+        seen_ids = {container.container_id} | set(exclude_container_ids or ())
         for name in container.fallback_providers:
             # A fallback uses its own explicit credentials, model and cost tier.
             for c in available:
@@ -660,6 +801,7 @@ class Orchestrator:
                     c.active
                     and (c.container_id == name or c.provider == name)
                     and c.container_id not in seen_ids
+                    and (not require_write_capable or not self._is_read_only_container(c))
                     and self._is_container_model_eligible(c, capabilities, provider_models)
                 ):
                     candidates.append(c)
@@ -668,6 +810,7 @@ class Orchestrator:
             if (
                 c.active
                 and c.container_id not in seen_ids
+                and (not require_write_capable or not self._is_read_only_container(c))
                 and self._is_container_model_eligible(c, capabilities, provider_models)
             ):
                 candidates.append(c)
@@ -868,10 +1011,41 @@ class Orchestrator:
                 state = await self.get_state(run_id)
                 if "human_review_gate" in state["next"]:
                     await self._update_task(kanban_id, status="Review")
+                    questions: list[str] = []
+                    audits = state.get("audits") or {}
+                    for raw_m in state.get("milestones") or []:
+                        if not isinstance(raw_m, dict):
+                            continue
+                        mid = raw_m.get("milestone_id", "")
+                        title = raw_m.get("title") or mid or "Milestone"
+                        audit = audits.get(mid) if isinstance(audits, dict) else None
+                        if not isinstance(audit, dict):
+                            continue
+                        needs_human = bool(audit.get("human_review_required")) or (
+                            audit.get("status") != "DOD_PASSED"
+                        )
+                        if not needs_human:
+                            continue
+                        remediation = audit.get("remediation_brief")
+                        if remediation and str(remediation).strip():
+                            questions.append(
+                                f"Milestone '{title}' requires human input: {str(remediation).strip()}"
+                            )
+                        else:
+                            questions.append(
+                                f"Milestone '{title}' requires human review. Please clarify or approve how to proceed."
+                            )
+                    if questions:
+                        await self._surface_human_questions(kanban_id, questions)
                     await self._emit(run_id, kanban_id, "HUMAN_GATE", {"node": "human_review_gate"})
                 return state
-            except Exception:
+            except Exception as exc:
                 await self._update_task(kanban_id, status="Failed")
+                detail = str(exc).strip() or type(exc).__name__
+                await self._surface_human_questions(
+                    kanban_id,
+                    [f"Run failed: {detail}. Please clarify requirements or update the task before retrying."],
+                )
                 raise
 
     async def resume(self, run_id: str, decision: Any = True) -> dict:

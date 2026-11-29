@@ -116,6 +116,20 @@ class DatabaseManager:
                         ON card_logs(kanban_id, id);
                     CREATE INDEX IF NOT EXISTS card_logs_run_idx
                         ON card_logs(run_id, id);
+                    CREATE TABLE IF NOT EXISTS intake_threads (
+                        thread_id TEXT PRIMARY KEY NOT NULL,
+                        updated_at TEXT NOT NULL,
+                        data TEXT NOT NULL
+                    );
+                    CREATE TABLE IF NOT EXISTS intake_messages (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        message_id TEXT UNIQUE NOT NULL,
+                        thread_id TEXT NOT NULL REFERENCES intake_threads(thread_id) ON DELETE CASCADE,
+                        created_at TEXT NOT NULL,
+                        data TEXT NOT NULL
+                    );
+                    CREATE INDEX IF NOT EXISTS intake_messages_thread_idx
+                        ON intake_messages(thread_id, id);
                     """
                 )
                 if self.seed_path is not False:
@@ -302,6 +316,67 @@ class DatabaseManager:
 
     async def delete_task(self, task_id: str) -> bool:
         return bool(await self._write("DELETE FROM kanban_tasks WHERE task_id=?", (task_id,)))
+
+    async def upsert_intake_thread(self, thread: "IntakeThread") -> "IntakeThread":
+        from dagger.schema import IntakeThread
+
+        thread = IntakeThread.model_validate(
+            thread.model_dump() if isinstance(thread, IntakeThread) else thread
+        )
+        await self._write(
+            """INSERT INTO intake_threads (thread_id, updated_at, data) VALUES (?, ?, ?)
+               ON CONFLICT(thread_id) DO UPDATE SET updated_at=excluded.updated_at, data=excluded.data""",
+            (thread.thread_id, thread.updated_at.isoformat(), thread.model_dump_json()),
+        )
+        return thread
+
+    async def get_intake_thread(self, thread_id: str) -> "IntakeThread | None":
+        from dagger.schema import IntakeThread
+
+        rows = await self._read("SELECT data FROM intake_threads WHERE thread_id=?", (thread_id,))
+        return IntakeThread.model_validate_json(rows[0][0]) if rows else None
+
+    async def list_intake_threads(self) -> list["IntakeThread"]:
+        from dagger.schema import IntakeThread
+
+        rows = await self._read("SELECT data FROM intake_threads ORDER BY updated_at DESC")
+        return [IntakeThread.model_validate_json(row[0]) for row in rows]
+
+    async def append_intake_message(self, message: "IntakeMessage") -> "IntakeMessage":
+        from dagger.schema import IntakeMessage
+
+        message = IntakeMessage.model_validate(
+            message.model_dump() if isinstance(message, IntakeMessage) else message
+        )
+        await self._write(
+            """INSERT INTO intake_messages (message_id, thread_id, created_at, data)
+               VALUES (?, ?, ?, ?)""",
+            (message.message_id, message.thread_id, message.created_at.isoformat(), message.model_dump_json()),
+        )
+        return message
+
+    async def update_intake_message(self, message: "IntakeMessage") -> "IntakeMessage":
+        from dagger.schema import IntakeMessage
+
+        message = IntakeMessage.model_validate(
+            message.model_dump() if isinstance(message, IntakeMessage) else message
+        )
+        await self._write(
+            """UPDATE intake_messages SET data=? WHERE message_id=?""",
+            (message.model_dump_json(), message.message_id),
+        )
+        return message
+
+    async def list_intake_messages(self, thread_id: str, limit: int = 200) -> list["IntakeMessage"]:
+        from dagger.schema import IntakeMessage
+
+        rows = await self._read(
+            """SELECT data FROM (
+                   SELECT id, data FROM intake_messages WHERE thread_id=? ORDER BY id DESC LIMIT ?
+               ) sub ORDER BY id ASC""",
+            (thread_id, limit),
+        )
+        return [IntakeMessage.model_validate_json(row[0]) for row in rows]
 
     async def upsert_event(self, event: GraphEvent) -> GraphEvent:
         event = GraphEvent.model_validate(
@@ -509,9 +584,8 @@ class DatabaseManager:
             "text": raw_text,
             "ts": str(entry.get("ts") or ""),
         }
+        conn = await self._get_connection()
         async with self._lock:
-            assert self._connection is not None
-            conn = self._connection
             await conn.execute(
                 """
                 INSERT OR IGNORE INTO card_logs
@@ -558,9 +632,8 @@ class DatabaseManager:
         self, kanban_id: str, *, run_id: str | None = None, limit: int = 500
     ) -> list[dict[str, Any]]:
         bounded_limit = max(1, min(int(limit), 2000))
+        conn = await self._get_connection()
         async with self._lock:
-            assert self._connection is not None
-            conn = self._connection
             if run_id is not None:
                 cursor = await conn.execute(
                     """

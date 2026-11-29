@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowDown, Terminal } from 'lucide-react';
+import { ArrowDown, Check, Copy, Terminal } from 'lucide-react';
 import type { CardLogChannel, CardLogEntry, Task } from '../types';
 
 type FilterTab = 'all' | 'dialogue' | 'terminal' | 'system';
@@ -49,6 +49,40 @@ const CHANNEL_LABEL: Record<CardLogChannel, string> = {
   system: 'SYSTEM',
 };
 
+function formatLogLine(entry: CardLogEntry): string {
+  const source = entry.provider ? `${entry.node_id} · ${entry.provider}` : entry.node_id;
+  const channel = (CHANNEL_LABEL[entry.channel] ?? entry.channel).toUpperCase();
+  return `[${formatTime(entry.ts)}] [${source}] [${channel}] ${entry.text}`;
+}
+
+async function copyToClipboard(text: string): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall through to textarea fallback
+    }
+  }
+  if (typeof document === 'undefined') return false;
+  const textarea = document.createElement('textarea');
+  textarea.value = text;
+  textarea.setAttribute('readonly', '');
+  textarea.style.position = 'fixed';
+  textarea.style.opacity = '0';
+  document.body.appendChild(textarea);
+  textarea.select();
+  let ok = false;
+  try {
+    ok = document.execCommand('copy');
+  } catch {
+    ok = false;
+  } finally {
+    document.body.removeChild(textarea);
+  }
+  return ok;
+}
+
 export default function CardTerminal({
   task,
   logs,
@@ -60,7 +94,34 @@ export default function CardTerminal({
 }) {
   const [filter, setFilter] = useState<FilterTab>('all');
   const [autoScroll, setAutoScroll] = useState(true);
+  const [copiedTarget, setCopiedTarget] = useState<'all' | 'filtered' | null>(null);
+  const [copiedCount, setCopiedCount] = useState(0);
   const bodyRef = useRef<HTMLDivElement | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleCopy = async (target: 'all' | 'filtered', entries: CardLogEntry[]) => {
+    if (entries.length === 0) return;
+    const text = entries.map(formatLogLine).join('\n');
+    const ok = await copyToClipboard(text);
+    if (!ok) return;
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+    }
+    setCopiedTarget(target);
+    setCopiedCount(entries.length);
+    copyTimerRef.current = window.setTimeout(() => {
+      setCopiedTarget(null);
+      copyTimerRef.current = null;
+    }, 2000);
+  };
 
   const filteredLogs = useMemo(() => {
     if (filter === 'all') return logs;
@@ -134,6 +195,28 @@ export default function CardTerminal({
               {tab.label}
             </button>
           ))}
+          <button
+            type="button"
+            className={`terminal-copy-btn ${copiedTarget === 'all' ? 'copied' : ''}`}
+            disabled={logs.length === 0}
+            onClick={() => handleCopy('all', logs)}
+            title="Copy all terminal logs"
+          >
+            {copiedTarget === 'all' ? <Check size={12} /> : <Copy size={12} />}
+            {copiedTarget === 'all' ? `Copied (${copiedCount} lines)` : 'Copy All'}
+          </button>
+          {filter !== 'all' && (
+            <button
+              type="button"
+              className={`terminal-copy-btn ${copiedTarget === 'filtered' ? 'copied' : ''}`}
+              disabled={filteredLogs.length === 0}
+              onClick={() => handleCopy('filtered', filteredLogs)}
+              title="Copy filtered terminal logs"
+            >
+              {copiedTarget === 'filtered' ? <Check size={12} /> : <Copy size={12} />}
+              {copiedTarget === 'filtered' ? `Copied (${copiedCount} lines)` : 'Copy Filtered'}
+            </button>
+          )}
         </div>
       </div>
 

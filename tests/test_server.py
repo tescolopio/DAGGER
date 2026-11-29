@@ -83,7 +83,7 @@ def test_health_catalog_and_task_validation(client):
 
 
 def test_graph_websocket_and_running_transition(client):
-    task_id = client.post("/api/tasks", json={"title": "Ship it"}).json()["task_id"]
+    task_id = client.post("/api/tasks", json={"title": "Ship it", "auto_groom": False}).json()["task_id"]
     with client.websocket_connect("/ws") as websocket:
         assert websocket.receive_json() == {"nodes": [], "edges": []}
         task = client.patch(f"/api/tasks/{task_id}", json={"status": "Running"}).json()
@@ -876,3 +876,585 @@ def test_credentials_for_local_and_api_clearing_base_url_and_downshift_400(tmp_p
             json={"target_model": "llama-3.1-8b-instant"},
         )
         assert ds_missing.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_surfaces_human_questions_on_review_and_failure(tmp_path: Path) -> None:
+    from httpx import ASGITransport, AsyncClient
+    from dagger.schema import KanbanTask
+
+    app = server.create_app(
+        tmp_path / "dagger.sqlite3",
+        tmp_path / "checkpoints.sqlite3",
+        container_dir=tmp_path / "containers",
+    )
+    async with app.router.lifespan_context(app):
+        orch = app.state.orchestrator
+        # 1. Simulate human_review_gate pause
+        task = KanbanTask(
+            task_id="t-review",
+            title="Review task",
+            description="Needs review",
+            status="Running",
+            run_id="run-review",
+        )
+        await app.state.db.upsert_task(task)
+        await orch._surface_human_questions(
+            "t-review",
+            ["Milestone 'M1' requires human input: Verify API contract"],
+        )
+        await orch._update_task("t-review", status="Review")
+
+        updated = await app.state.db.get_task("t-review")
+        assert updated is not None
+        assert updated.status == "Review"
+        assert updated.backlog_review is not None
+        assert updated.backlog_review.questions == [
+            "Milestone 'M1' requires human input: Verify API contract"
+        ]
+
+        # 2. Clarifying a Review task with questions moves it back to Backlog
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            clar_resp = await client.post(
+                "/api/tasks/t-review/clarify",
+                json={
+                    "question_answers": [
+                        {
+                            "question": "Milestone 'M1' requires human input: Verify API contract",
+                            "answer": "Use v2 JSON schema",
+                        }
+                    ]
+                },
+            )
+            assert clar_resp.status_code == 200
+            body = clar_resp.json()
+            assert body["status"] == "Backlog"
+            assert body["backlog_review"]["answered_questions"][0]["answer"] == "Use v2 JSON schema"
+
+            # 3. Non-Backlog task without questions still returns 409
+            task_no_q = KanbanTask(
+                task_id="t-failed-no-q",
+                title="Failed no q",
+                description="Failed",
+                status="Failed",
+            )
+            await app.state.db.upsert_task(task_no_q)
+            resp_409 = await client.post("/api/tasks/t-failed-no-q/clarify", json={"answer": "Retry"})
+            assert resp_409.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_start_surfaces_questions_only_when_needed_and_preserves_review(tmp_path: Path) -> None:
+    from unittest.mock import AsyncMock
+    from dagger.schema import BacklogReview, KanbanTask, QuestionAnswer
+
+    app = server.create_app(
+        tmp_path / "dagger.sqlite3",
+        tmp_path / "checkpoints.sqlite3",
+        container_dir=tmp_path / "containers",
+    )
+    async with app.router.lifespan_context(app):
+        orch = app.state.orchestrator
+
+        # 1. Clean all-DOD_PASSED Review does NOT surface questions
+        await app.state.db.upsert_task(
+            KanbanTask(task_id="t-clean", title="Clean", description="Clean", status="Planning", run_id="run-clean")
+        )
+        orch.graph.ainvoke = AsyncMock(return_value={})
+        orch.get_state = AsyncMock(
+            return_value={
+                "next": ("human_review_gate",),
+                "milestones": [{"milestone_id": "m1", "title": "M1"}],
+                "audits": {"m1": {"status": "DOD_PASSED", "human_review_required": False}},
+            }
+        )
+        await orch.start("run-clean", "Clean", kanban_id="t-clean")
+        clean_task = await app.state.db.get_task("t-clean")
+        assert clean_task is not None
+        assert clean_task.status == "Review"
+        assert clean_task.backlog_review is None
+
+        # 2. human_review_required=True surfaces question
+        await app.state.db.upsert_task(
+            KanbanTask(task_id="t-hr", title="HR", description="HR", status="Planning", run_id="run-hr")
+        )
+        orch.get_state = AsyncMock(
+            return_value={
+                "next": ("human_review_gate",),
+                "milestones": [{"milestone_id": "m1", "title": "M1"}],
+                "audits": {
+                    "m1": {
+                        "status": "DOD_FAILED",
+                        "human_review_required": True,
+                        "remediation_brief": "Need API key scope",
+                    }
+                },
+            }
+        )
+        await orch.start("run-hr", "HR", kanban_id="t-hr")
+        hr_task = await app.state.db.get_task("t-hr")
+        assert hr_task is not None
+        assert hr_task.status == "Review"
+        assert hr_task.backlog_review is not None
+        assert hr_task.backlog_review.questions == [
+            "Milestone 'M1' requires human input: Need API key scope"
+        ]
+
+        # 3. Exception -> Failed surfaces error question while preserving existing BacklogReview fields
+        await app.state.db.upsert_task(
+            KanbanTask(
+                task_id="t-err",
+                title="Err",
+                description="Err",
+                status="Planning",
+                run_id="run-err",
+                backlog_review=BacklogReview(
+                    readiness="ready",
+                    refined_spec="Keep this spec",
+                    answered_questions=[QuestionAnswer(question="Q1", answer="A1")],
+                ),
+            )
+        )
+        orch.graph.ainvoke = AsyncMock(side_effect=RuntimeError("Planner crashed"))
+        with pytest.raises(RuntimeError, match="Planner crashed"):
+            await orch.start("run-err", "Err", kanban_id="t-err")
+        err_task = await app.state.db.get_task("t-err")
+        assert err_task is not None
+        assert err_task.status == "Failed"
+        assert err_task.backlog_review is not None
+        assert err_task.backlog_review.refined_spec == "Keep this spec"
+        assert len(err_task.backlog_review.answered_questions) == 1
+        assert "Planner crashed" in err_task.backlog_review.questions[0]
+
+
+def test_backlog_review_pm_triage_full_auto_resolution_and_promotion(tmp_path: Path) -> None:
+    import json
+    import time
+    from dagger.schema import AgentContainer, EndpointCapability
+    from dagger.server import create_app
+
+    triage_calls = 0
+    backlog_calls = 0
+
+    async def runner(container: AgentContainer, prompt: str) -> str:
+        nonlocal triage_calls, backlog_calls
+        assert container.allowed_tools == ["read", "search"]
+        if "triaging backlog clarification questions" in prompt:
+            triage_calls += 1
+            return json.dumps(
+                {
+                    "decisions": [
+                        {
+                            "question": "Which DB mode is used?",
+                            "answer": "SQLite WAL mode is configured in DaggerDB.",
+                            "evidence": "src/dagger/db.py:PRAGMA journal_mode=WAL",
+                            "confidence": "high",
+                            "requires_human": False,
+                        }
+                    ]
+                }
+            )
+        backlog_calls += 1
+        if backlog_calls == 1:
+            return json.dumps(
+                {
+                    "readiness": "needs_clarification",
+                    "summary": "Needs DB mode clarification",
+                    "refined_spec": "",
+                    "acceptance_criteria": [],
+                    "target_paths": [],
+                    "questions": ["Which DB mode is used?"],
+                    "missing_requirements": ["db mode"],
+                }
+            )
+        return json.dumps(
+            {
+                "readiness": "ready",
+                "summary": "Ready for planning",
+                "refined_spec": "Use SQLite WAL mode",
+                "acceptance_criteria": ["WAL mode preserved"],
+                "target_paths": ["src/dagger/db.py"],
+                "questions": [],
+                "missing_requirements": [],
+            }
+        )
+
+    class _FakeRunner:
+        def __init__(self, r):
+            self.r = r
+
+        async def run(self, container, task):
+            return await self.r(container, task.prompt)
+
+    class _FakeRegistry:
+        def __init__(self, r):
+            self.runner = _FakeRunner(r)
+
+        def get(self, _provider):
+            return self.runner
+
+        async def run(self, container, task):
+            return await self.runner.run(container, task)
+
+    class _FakeOrch:
+        def __init__(self, r):
+            self.registry = _FakeRegistry(r)
+
+        async def start(self, *_args, **_kwargs):
+            return None
+
+    app = create_app(
+        tmp_path / "dagger.db",
+        container_dir=tmp_path / "containers",
+        project=tmp_path,
+    )
+    with TestClient(app) as client:
+        app.state.orchestrator = _FakeOrch(runner)
+        client.portal.call(
+            app.state.db.upsert_capability,
+            EndpointCapability(provider="claude", model_name="claude-sonnet-4", healthy=True),
+        )
+        client.portal.call(
+            app.state.db.upsert_container,
+            AgentContainer(
+                container_id="c-claude",
+                name="Claude",
+                role="planner",
+                provider="claude",
+                model="claude-sonnet-4",
+            ),
+        )
+        res = client.post(
+            "/api/tasks",
+            json={
+                "title": "Check DB mode",
+                "description": "Verify DB settings",
+                "auto_promote": True,
+                "auto_groom": True,
+            },
+        )
+        assert res.status_code == 201
+        task_id = res.json()["task_id"]
+
+        deadline = time.time() + 5.0
+        task_data = None
+        while time.time() < deadline:
+            tasks_list = client.get("/api/tasks").json()
+            task_data = next((t for t in tasks_list if t["task_id"] == task_id), None)
+            if task_data and task_data.get("status") == "Planning":
+                break
+            time.sleep(0.05)
+
+        assert task_data is not None
+        assert task_data["status"] == "Planning"
+        assert triage_calls == 1
+        assert backlog_calls == 2
+        assert "PM Auto-Clarifications:" in task_data["description"]
+        assert "Verify DB settings" in task_data["description"]
+        answered = task_data["backlog_review"]["answered_questions"]
+        assert len(answered) == 1
+        assert answered[0]["source"] == "pm_agent"
+        assert answered[0]["evidence"] == "src/dagger/db.py:PRAGMA journal_mode=WAL"
+
+
+def test_backlog_review_pm_triage_partial_resolution_escalates_remaining_only(tmp_path: Path) -> None:
+    import json
+    import time
+    from dagger.schema import AgentContainer, EndpointCapability
+    from dagger.server import create_app
+
+    triage_calls = 0
+    backlog_calls = 0
+
+    async def runner(container: AgentContainer, prompt: str) -> str:
+        nonlocal triage_calls, backlog_calls
+        assert container.allowed_tools == ["read", "search"]
+        if "Conversational Intake Agent" in prompt:
+            return json.dumps(
+                {
+                    "reply": "Created task",
+                    "proposed_tasks": [],
+                    "clarifications": [],
+                    "open_questions": [],
+                    "readiness_score": 50,
+                }
+            )
+        if "triaging backlog clarification questions" in prompt:
+            triage_calls += 1
+            return json.dumps(
+                {
+                    "decisions": [
+                        {
+                            "question": "Where is QuestionAnswer defined?",
+                            "answer": "In src/dagger/schema.py",
+                            "evidence": "src/dagger/schema.py:QuestionAnswer",
+                            "confidence": "high",
+                            "requires_human": False,
+                        },
+                        {
+                            "question": "What should the default timeout be?",
+                            "answer": "",
+                            "evidence": "",
+                            "confidence": "low",
+                            "requires_human": True,
+                        },
+                    ]
+                }
+            )
+        backlog_calls += 1
+        return json.dumps(
+            {
+                "readiness": "needs_clarification",
+                "summary": "Needs clarification",
+                "refined_spec": "",
+                "acceptance_criteria": [],
+                "target_paths": [],
+                "questions": [
+                    "Where is QuestionAnswer defined?",
+                    "What should the default timeout be?",
+                ],
+                "missing_requirements": ["timeout"],
+            }
+        )
+
+    class _FakeRunner:
+        def __init__(self, r):
+            self.r = r
+
+        async def run(self, container, task):
+            return await self.r(container, task.prompt)
+
+    class _FakeRegistry:
+        def __init__(self, r):
+            self.runner = _FakeRunner(r)
+
+        def get(self, _provider):
+            return self.runner
+
+        async def run(self, container, task):
+            return await self.runner.run(container, task)
+
+    class _FakeOrch:
+        def __init__(self, r):
+            self.registry = _FakeRegistry(r)
+
+        async def start(self, *_args, **_kwargs):
+            return None
+
+    app = create_app(
+        tmp_path / "dagger.db",
+        container_dir=tmp_path / "containers",
+        project=tmp_path,
+    )
+    with TestClient(app) as client:
+        app.state.orchestrator = _FakeOrch(runner)
+        client.portal.call(
+            app.state.db.upsert_capability,
+            EndpointCapability(provider="claude", model_name="claude-sonnet-4", healthy=True),
+        )
+        client.portal.call(
+            app.state.db.upsert_container,
+            AgentContainer(
+                container_id="c-claude",
+                name="Claude",
+                role="planner",
+                provider="claude",
+                model="claude-sonnet-4",
+            ),
+        )
+        thread_res = client.post("/api/intake/threads", json={"title": "Partial triage"})
+        assert thread_res.status_code == 201
+        thread_id = thread_res.json()["thread_id"]
+
+        res = client.post(
+            "/api/tasks",
+            json={
+                "title": "Partial triage task",
+                "description": "Original desc",
+                "intake_thread_id": thread_id,
+                "auto_promote": True,
+                "auto_groom": True,
+            },
+        )
+        assert res.status_code == 201
+        task_id = res.json()["task_id"]
+
+        deadline = time.time() + 5.0
+        task_data = None
+        while time.time() < deadline:
+            tasks_list = client.get("/api/tasks").json()
+            task_data = next((t for t in tasks_list if t["task_id"] == task_id), None)
+            if (
+                task_data
+                and task_data.get("readiness") == "needs_clarification"
+                and backlog_calls >= 2
+                and len((task_data.get("backlog_review") or {}).get("answered_questions", [])) == 1
+            ):
+                break
+            time.sleep(0.05)
+
+        assert task_data is not None
+        assert task_data["status"] == "Backlog"
+        assert task_data["readiness"] == "needs_clarification", task_data["backlog_review"]["summary"]
+        assert triage_calls == 1
+        assert backlog_calls == 2
+        assert task_data["backlog_review"]["questions"] == ["What should the default timeout be?"]
+        answered = task_data["backlog_review"]["answered_questions"]
+        assert len(answered) == 1
+        assert answered[0]["source"] == "pm_agent"
+        assert answered[0]["evidence"] == "src/dagger/schema.py:QuestionAnswer"
+
+        msgs_res = client.get(f"/api/intake/threads/{thread_id}")
+        assert msgs_res.status_code == 200
+        assistant_msgs = [
+            m
+            for m in msgs_res.json()["messages"]
+            if m["role"] == "assistant" and m.get("open_questions")
+        ]
+        assert assistant_msgs
+        assert assistant_msgs[-1]["open_questions"] == ["What should the default timeout be?"]
+
+
+def test_backlog_review_pm_triage_preserves_followup_questions_from_rerun(tmp_path: Path) -> None:
+    import json
+    import time
+    from dagger.schema import AgentContainer, EndpointCapability
+    from dagger.server import create_app
+
+    triage_calls = 0
+    backlog_calls = 0
+
+    async def runner(container: AgentContainer, prompt: str) -> str:
+        nonlocal triage_calls, backlog_calls
+        assert container.allowed_tools == ["read", "search"]
+        if "triaging backlog clarification questions" in prompt:
+            triage_calls += 1
+            return json.dumps(
+                {
+                    "decisions": [
+                        {
+                            "question": "Which DB mode is used?",
+                            "answer": "SQLite WAL mode",
+                            "evidence": "src/dagger/db.py:PRAGMA journal_mode=WAL",
+                            "confidence": "high",
+                            "requires_human": False,
+                        }
+                    ]
+                }
+            )
+        backlog_calls += 1
+        if backlog_calls == 1:
+            return json.dumps(
+                {
+                    "readiness": "needs_clarification",
+                    "summary": "Needs DB mode",
+                    "refined_spec": "",
+                    "acceptance_criteria": [],
+                    "target_paths": [],
+                    "questions": ["Which DB mode is used?"],
+                    "missing_requirements": ["db mode"],
+                }
+            )
+        return json.dumps(
+            {
+                "readiness": "needs_clarification",
+                "summary": "Needs follow-up",
+                "refined_spec": "",
+                "acceptance_criteria": [],
+                "target_paths": [],
+                "questions": ["Which DB mode is used?", "What retention period is required?"],
+                "missing_requirements": ["retention"],
+            }
+        )
+
+    class _FakeRunner:
+        def __init__(self, r):
+            self.r = r
+
+        async def run(self, container, task):
+            return await self.r(container, task.prompt)
+
+    class _FakeRegistry:
+        def __init__(self, r):
+            self.runner = _FakeRunner(r)
+
+        def get(self, _provider):
+            return self.runner
+
+        async def run(self, container, task):
+            return await self.runner.run(container, task)
+
+    class _FakeOrch:
+        def __init__(self, r):
+            self.registry = _FakeRegistry(r)
+
+        async def start(self, *_args, **_kwargs):
+            return None
+
+    app = create_app(
+        tmp_path / "dagger.db",
+        container_dir=tmp_path / "containers",
+        project=tmp_path,
+    )
+    with TestClient(app) as client:
+        app.state.orchestrator = _FakeOrch(runner)
+        client.portal.call(
+            app.state.db.upsert_capability,
+            EndpointCapability(provider="claude", model_name="claude-sonnet-4", healthy=True),
+        )
+        client.portal.call(
+            app.state.db.upsert_container,
+            AgentContainer(
+                container_id="c-claude",
+                name="Claude",
+                role="planner",
+                provider="claude",
+                model="claude-sonnet-4",
+            ),
+        )
+        thread_res = client.post("/api/intake/threads", json={"title": "Followup triage"})
+        assert thread_res.status_code == 201
+        thread_id = thread_res.json()["thread_id"]
+
+        res = client.post(
+            "/api/tasks",
+            json={
+                "title": "Followup triage task",
+                "description": "Original desc",
+                "intake_thread_id": thread_id,
+                "auto_promote": True,
+                "auto_groom": True,
+            },
+        )
+        assert res.status_code == 201
+        task_id = res.json()["task_id"]
+
+        deadline = time.time() + 5.0
+        task_data = None
+        while time.time() < deadline:
+            tasks_list = client.get("/api/tasks").json()
+            task_data = next((t for t in tasks_list if t["task_id"] == task_id), None)
+            if (
+                task_data
+                and task_data.get("readiness") == "needs_clarification"
+                and backlog_calls >= 2
+                and len((task_data.get("backlog_review") or {}).get("answered_questions", [])) == 1
+            ):
+                break
+            time.sleep(0.05)
+
+        assert task_data is not None
+        assert triage_calls == 1
+        assert backlog_calls == 2
+        assert task_data["backlog_review"]["questions"] == ["What retention period is required?"]
+        assert len(task_data["backlog_review"]["answered_questions"]) == 1
+
+        msgs_res = client.get(f"/api/intake/threads/{thread_id}")
+        assert msgs_res.status_code == 200
+        assistant_msgs = [
+            m
+            for m in msgs_res.json()["messages"]
+            if m["role"] == "assistant" and m.get("open_questions")
+        ]
+        assert assistant_msgs
+        assert assistant_msgs[-1]["open_questions"] == ["What retention period is required?"]

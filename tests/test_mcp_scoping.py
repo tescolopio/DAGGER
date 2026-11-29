@@ -128,10 +128,12 @@ def test_gemini_extension_manifests_scope_tools():
     assert "excludeTools" not in rw["mcpServers"]["codescalpel"]
 
 
-def test_agy_read_only_uses_plan_mode():
+def test_agy_read_only_omits_mode_and_skip_permissions():
     ro = AgyCliRunner().arguments(_container("agy", ["read", "search"]), "p", None, mcp_tools=ALL_TOOLS)
-    assert _flag_values(ro, "--mode") == ["plan"]
+    assert "--mode" not in ro
+    assert "--dangerously-skip-permissions" not in ro
     rw = AgyCliRunner().arguments(_container("agy", ["read", "write"]), "p", None)
+    assert "--dangerously-skip-permissions" in rw
     assert "--mode" not in rw
 
 

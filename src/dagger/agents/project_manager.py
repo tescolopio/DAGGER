@@ -14,6 +14,7 @@ import re
 import shlex
 import signal
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Awaitable, Callable, Mapping, Sequence
 
@@ -900,6 +901,134 @@ class ProjectManager:
         self.command_timeout = command_timeout
         self._last_failure_signatures: dict[tuple[str, str, str], tuple[int, str]] = {}
 
+    async def triage_questions(
+        self,
+        task: Any,
+        questions: list[str],
+        *,
+        board_tasks: list[Any] | None = None,
+        skills_text: str = "",
+    ) -> Any:
+        """Triage backlog clarification questions using the read-only planner.
+
+        Answers deterministic repo/spec questions with high-confidence file
+        evidence; escalates ambiguous or unverified questions to human review.
+        """
+        from dagger.schema import QuestionAnswer, QuestionTriageDecision, QuestionTriageResult
+
+        cleaned_questions = [q for q in questions if isinstance(q, str) and q.strip()]
+        if not cleaned_questions:
+            return QuestionTriageResult(
+                resolved_answers=[],
+                human_questions=[],
+                requires_human=False,
+            )
+
+        def _fallback() -> QuestionTriageResult:
+            return QuestionTriageResult(
+                resolved_answers=[],
+                human_questions=list(cleaned_questions),
+                requires_human=True,
+            )
+
+        if self.planner is None:
+            return _fallback()
+
+        board_summary = [
+            {
+                "task_id": getattr(t, "task_id", ""),
+                "title": getattr(t, "title", ""),
+                "status": getattr(t, "status", ""),
+                "description": (getattr(t, "description", "") or "")[:300],
+            }
+            for t in (board_tasks or [])
+            if getattr(t, "task_id", None) != getattr(task, "task_id", None)
+        ][:25]
+
+        payload = {
+            "task": {
+                "task_id": getattr(task, "task_id", ""),
+                "title": getattr(task, "title", ""),
+                "description": getattr(task, "description", ""),
+            },
+            "questions": cleaned_questions,
+            "board_tasks": board_summary,
+        }
+        prompt = (
+            "You are a read-only Project Manager triaging backlog clarification questions. "
+            "Inspect repository files, schemas, and existing board tasks to determine which "
+            "questions have deterministic, verifiable answers in the codebase/spec vs which "
+            "require human product/policy/priority decisions.\n"
+            "Return ONLY JSON as:\n"
+            '{"decisions":[{"question":"<exact input question>","answer":"...",'
+            '"evidence":"<file path or symbol citation>","confidence":"high|medium|low",'
+            '"requires_human":false}]}\n'
+            "Rules:\n"
+            "- Only set requires_human=false when confidence=='high' AND you provide a concrete, "
+            "non-empty evidence file path/citation and a non-empty answer.\n"
+            "- For ambiguous product, policy, UX, or priority questions, set requires_human=true.\n"
+            "- Include every input question in decisions.\n"
+            + (f"Available Workspace Skills:\n{skills_text}\n" if skills_text else "")
+            + json.dumps(payload, ensure_ascii=False)
+        )
+
+        try:
+            raw_response = await self.planner(prompt)
+            parsed = _parse_planner_json(raw_response)
+        except Exception:
+            return _fallback()
+
+        if not isinstance(parsed, dict) or not isinstance(parsed.get("decisions"), list):
+            return _fallback()
+
+        decisions_by_question: dict[str, QuestionTriageDecision] = {}
+        for item in parsed["decisions"]:
+            if not isinstance(item, dict):
+                continue
+            try:
+                decision = QuestionTriageDecision.model_validate(item)
+            except Exception:
+                continue
+            q_key = decision.question.strip()
+            if q_key and q_key not in decisions_by_question:
+                decisions_by_question[q_key] = decision
+
+        resolved_answers: list[QuestionAnswer] = []
+        human_questions: list[str] = []
+        now = datetime.now(timezone.utc)
+
+        for original_q in cleaned_questions:
+            decision = decisions_by_question.get(original_q.strip())
+            if decision is None:
+                human_questions.append(original_q)
+                continue
+            evidence_text = (decision.evidence or "").strip()
+            answer_text = decision.answer.strip()
+            if (
+                not decision.requires_human
+                and decision.confidence == "high"
+                and evidence_text
+                and answer_text
+            ):
+                resolved_answers.append(
+                    QuestionAnswer(
+                        question=original_q,
+                        answer=answer_text,
+                        answered_at=now,
+                        related_task_id=getattr(task, "task_id", None),
+                        source="pm_agent",
+                        evidence=evidence_text,
+                    )
+                )
+            else:
+                human_questions.append(original_q)
+
+        return QuestionTriageResult(
+            resolved_answers=resolved_answers,
+            human_questions=human_questions,
+            requires_human=bool(human_questions),
+        )
+
     async def decompose_goal(
         self,
         task,
@@ -913,6 +1042,18 @@ class ProjectManager:
         planner = executor or self.planner
         if planner is None:
             raise ValueError("a planner executor is required")
+        prompt_payload: dict[str, Any] = {"title": task.title, "description": task.description}
+        review = getattr(task, "backlog_review", None)
+        if review is not None and (
+            getattr(review, "refined_spec", None)
+            or getattr(review, "acceptance_criteria", None)
+            or getattr(review, "target_paths", None)
+        ):
+            prompt_payload["backlog_review"] = {
+                "refined_spec": review.refined_spec,
+                "acceptance_criteria": list(review.acceptance_criteria),
+                "target_paths": list(review.target_paths),
+            }
         prompt = (
             "Decompose this project into at least two actionable milestone DAG nodes. Return ONLY JSON "
             'as {"milestones":[{"milestone_id":"unique-id","title":"...",'
@@ -932,7 +1073,7 @@ class ProjectManager:
             "Include concrete, independently checkable criteria and commands.\n"
             + (f"Available Agent Rolodex:\n{rolodex_text}\n" if rolodex_text else "")
             + (f"Available Workspace Skills:\n{skills_text}\n" if skills_text else "")
-            + json.dumps({"title": task.title, "description": task.description}, ensure_ascii=False)
+            + json.dumps(prompt_payload, ensure_ascii=False)
         )
         response = await planner(prompt)
         value = _parse_planner_json(response)

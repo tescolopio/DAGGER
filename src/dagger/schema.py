@@ -134,6 +134,113 @@ class MilestoneTask(StrictModel):
     output_summary: str | None = None
 
 
+BacklogReadiness = Literal["unreviewed", "reviewing", "ready", "needs_clarification", "error"]
+
+
+class QuestionAnswer(StrictModel):
+    question: str = Field(min_length=1)
+    answer: str = Field(min_length=1)
+    answered_at: datetime | None = None
+    related_task_id: str | None = None
+    source_message_id: str | None = None
+    source: Literal["user", "pm_agent"] = "user"
+    evidence: str | None = None
+
+    @field_validator("answered_at", mode="before")
+    @classmethod
+    def parse_answered_at(cls, value: Any) -> Any:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")) if isinstance(value, str) else value
+
+
+class QuestionTriageDecision(StrictModel):
+    question: str = Field(min_length=1)
+    answer: str = ""
+    evidence: str | None = None
+    confidence: Literal["high", "medium", "low"] = "low"
+    requires_human: bool = True
+
+
+class QuestionTriageResult(StrictModel):
+    resolved_answers: list[QuestionAnswer] = Field(default_factory=list)
+    human_questions: list[str] = Field(default_factory=list)
+    requires_human: bool = False
+
+
+class BacklogReview(StrictModel):
+    readiness: BacklogReadiness = "unreviewed"
+    summary: str = ""
+    refined_spec: str | None = None
+    acceptance_criteria: list[str] = Field(default_factory=list)
+    target_paths: list[str] = Field(default_factory=list)
+    questions: list[str] = Field(default_factory=list)
+    answered_questions: list[QuestionAnswer] = Field(default_factory=list)
+    missing_requirements: list[str] = Field(default_factory=list)
+    auto_promoted: bool = False
+    reviewed_at: datetime | None = None
+    review_attempts: int = Field(default=0, ge=0)
+
+    @field_validator("reviewed_at", mode="before")
+    @classmethod
+    def parse_reviewed_at(cls, value: Any) -> Any:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")) if isinstance(value, str) else value
+
+
+class IntakeAttachment(StrictModel):
+    attachment_id: str = Field(default_factory=_id, min_length=1)
+    name: str = Field(min_length=1)
+    source: Literal["upload", "repo_file"]
+    mime_type: str = "text/plain"
+    repo_path: str | None = None
+    content_text: str = ""
+    byte_size: int = Field(default=0, ge=0)
+
+
+class ProposedTask(StrictModel):
+    proposal_id: str = Field(default_factory=_id, min_length=1)
+    title: str = Field(min_length=1)
+    description: str = ""
+    acceptance_criteria: list[str] = Field(default_factory=list)
+    target_paths: list[str] = Field(default_factory=list)
+    ready_hint: bool = False
+    added_task_id: str | None = None
+
+
+class IntakeMessage(StrictModel):
+    message_id: str = Field(default_factory=_id, min_length=1)
+    thread_id: str = Field(min_length=1)
+    role: Literal["user", "assistant", "system"]
+    content: str = ""
+    provider_id: str | None = None
+    model: str | None = None
+    attachments: list[IntakeAttachment] = Field(default_factory=list)
+    proposed_tasks: list[ProposedTask] = Field(default_factory=list)
+    open_questions: list[str] = Field(default_factory=list)
+    question_answers: list[QuestionAnswer] = Field(default_factory=list)
+    readiness_score: int | None = Field(default=None, ge=0, le=100)
+    related_task_id: str | None = None
+    created_at: datetime = Field(default_factory=_now)
+
+    @field_validator("created_at", mode="before")
+    @classmethod
+    def parse_created_at(cls, value: Any) -> Any:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")) if isinstance(value, str) else value
+
+
+class IntakeThread(StrictModel):
+    thread_id: str = Field(default_factory=_id, min_length=1)
+    title: str = Field(default="Workspace Intake", min_length=1)
+    provider_id: str | None = None
+    model: str | None = None
+    grill_mode: bool = True
+    created_at: datetime = Field(default_factory=_now)
+    updated_at: datetime = Field(default_factory=_now)
+
+    @field_validator("created_at", "updated_at", mode="before")
+    @classmethod
+    def parse_timestamp(cls, value: Any) -> Any:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")) if isinstance(value, str) else value
+
+
 class KanbanTask(StrictModel):
     task_id: str = Field(default_factory=_id, min_length=1)
     title: str = Field(min_length=1)
@@ -141,6 +248,10 @@ class KanbanTask(StrictModel):
     status: KanbanStatus = "Backlog"
     run_id: str | None = None
     milestones: list[MilestoneTask] = Field(default_factory=list)
+    readiness: BacklogReadiness = "unreviewed"
+    backlog_review: BacklogReview | None = None
+    auto_promote: bool = True
+    intake_thread_id: str | None = None
     created_at: datetime = Field(default_factory=_now)
     updated_at: datetime = Field(default_factory=_now)
 

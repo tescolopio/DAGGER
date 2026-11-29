@@ -21,11 +21,13 @@ from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.staticfiles import StaticFiles
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field, ValidationError
 from watchfiles import awatch
 
 from dagger import paths
+from dagger.agents.backlog_agent import BacklogAgent
 from dagger.agents.generator import AgentGenerator
+from dagger.agents.intake_agent import IntakeAgent, normalize_attachments
 from dagger.agents.orchestrator import Orchestrator
 from dagger.agents.project_manager import ProjectManager
 from dagger.bus import EventBus
@@ -33,8 +35,13 @@ from dagger.db import DatabaseManager
 from dagger.schema import (
     AgentContainer,
     AvailableModel,
+    BacklogReview,
     DefinitionOfDone,
+    IntakeMessage,
+    QuestionAnswer,
+    IntakeThread,
     KanbanTask,
+    ProposedTask,
     ProviderCredentialStatus,
     TaskEnvelope,
 )
@@ -265,6 +272,12 @@ def _select_pm_containers(
     return [container for _, container in eligible]
 
 
+class TaskClarifyRequest(BaseModel):
+    answer: str | None = None
+    question_answers: list[QuestionAnswer] = Field(default_factory=list)
+    note: str | None = None
+
+
 def create_app(
     db_path: str | Path | None = None,
     checkpoint_path: str | Path | None = None,
@@ -406,6 +419,8 @@ def create_app(
                 app.state.generator = generator
                 app.state.jobs = jobs
                 app.state.active_runs = set()
+                app.state.active_backlog_reviews = set()
+                app.state.backlog_semaphore = asyncio.Semaphore(2)
                 app.state.login_sessions = {}
 
                 async def watch_bus() -> None:
@@ -1072,12 +1087,348 @@ def create_app(
             "logs": logs,
         }
 
+    async def execute_read_only(
+        prompt: str,
+        *,
+        provider_id: str | None = None,
+        model: str | None = None,
+    ) -> tuple[str, str, str | None]:
+        containers = await app.state.db.list_containers()
+        capabilities = await app.state.db.list_capabilities()
+        provider_models = await app.state.db.list_provider_models()
+
+        cli_providers = {"claude", "codex", "gemini", "copilot", "agy"}
+        api_providers = {"groq", "local", "api"}
+        allowed_providers = cli_providers | api_providers
+
+        def _first_available_model(sp_id: str) -> str | None:
+            for pm in provider_models:
+                if pm.provider_id.lower() == sp_id and pm.available and pm.is_llm:
+                    return pm.model_id
+            return None
+
+        candidates: list[AgentContainer] = []
+        if provider_id:
+            req = provider_id.strip().lower()
+            if req not in allowed_providers:
+                raise HTTPException(status_code=400, detail=f"Unsupported LLM provider: {provider_id}")
+            for item in containers:
+                if (
+                    item.active
+                    and not _is_swarm_container(item)
+                    and not _is_non_llm_container(item, capabilities)
+                    and _infer_service_provider(item) == req
+                ):
+                    effective_model = model if model is not None else item.model
+                    if req in api_providers and not effective_model:
+                        effective_model = _first_available_model(req)
+                    candidates.append(
+                        item.model_copy(
+                            update={
+                                "allowed_tools": ["read", "search"],
+                                "model": effective_model,
+                            }
+                        )
+                    )
+            if not candidates:
+                effective_model = model
+                if req in api_providers and not effective_model:
+                    effective_model = _first_available_model(req)
+                if req == "groq":
+                    synth = AgentContainer(
+                        container_id="read-only-groq",
+                        name="read-only-groq",
+                        role="auditor",
+                        provider="api",
+                        cost_tier="metered_api",
+                        base_url=get_base_url("groq") or "https://api.groq.com/openai/v1",
+                        model=effective_model,
+                        allowed_tools=["read", "search"],
+                        active=True,
+                    )
+                elif req == "local":
+                    synth = AgentContainer(
+                        container_id="read-only-local",
+                        name="read-only-local",
+                        role="auditor",
+                        provider="api",
+                        cost_tier="local_free",
+                        base_url=get_base_url("local") or "http://127.0.0.1:8080/v1",
+                        model=effective_model,
+                        allowed_tools=["read", "search"],
+                        active=True,
+                    )
+                elif req == "api":
+                    synth = AgentContainer(
+                        container_id="read-only-api",
+                        name="read-only-api",
+                        role="auditor",
+                        provider="api",
+                        cost_tier="metered_api",
+                        base_url=get_base_url("api"),
+                        model=effective_model,
+                        allowed_tools=["read", "search"],
+                        active=True,
+                    )
+                else:
+                    synth = AgentContainer(
+                        container_id=f"read-only-{req}",
+                        name=f"read-only-{req}",
+                        role="auditor",
+                        provider=req,
+                        cost_tier="flat_subscription",
+                        model=effective_model,
+                        allowed_tools=["read", "search"],
+                        active=True,
+                    )
+                candidates.append(synth)
+        else:
+            for item in _select_pm_containers(containers, capabilities, provider_models):
+                candidates.append(
+                    item.model_copy(
+                        update={
+                            "allowed_tools": ["read", "search"],
+                            "model": model if model is not None else item.model,
+                        }
+                    )
+                )
+
+        if not candidates:
+            raise HTTPException(status_code=503, detail="No healthy read-only LLM provider available")
+
+        last_exc: Exception | None = None
+        for container in candidates:
+            try:
+                envelope = TaskEnvelope(
+                    task_id=str(uuid4()),
+                    run_id=str(uuid4()),
+                    kanban_id=str(uuid4()),
+                    prompt=prompt,
+                    container_id=container.container_id,
+                    worktree_path=str(project_root),
+                    dod=DefinitionOfDone(acceptance_criteria=[]),
+                )
+                result = await app.state.orchestrator.registry.run(container, envelope)
+                text = result.output if hasattr(result, "output") else str(result)
+                used_provider = provider_id.strip().lower() if provider_id else _infer_service_provider(container)
+                return str(text), used_provider, container.model
+            except Exception as exc:
+                last_exc = exc
+        raise HTTPException(status_code=502, detail=f"Read-only LLM execution failed: {last_exc}")
+
+    def _start_task_run(task: KanbanTask) -> KanbanTask:
+        if task.run_id and task.run_id in app.state.active_runs:
+            raise HTTPException(status_code=409, detail="Previous run is still executing")
+        task.run_id = str(uuid4())
+        return task
+
+    def _merge_answered_questions(
+        existing: list[QuestionAnswer],
+        incoming: list[QuestionAnswer],
+    ) -> list[QuestionAnswer]:
+        merged = list(existing)
+        index_by_q = {qa.question.strip(): idx for idx, qa in enumerate(merged)}
+        for qa in incoming:
+            key = qa.question.strip()
+            if key in index_by_q:
+                merged[index_by_q[key]] = qa
+            else:
+                index_by_q[key] = len(merged)
+                merged.append(qa)
+        return merged
+
+    async def _run_backlog_review(task_id: str) -> None:
+        try:
+            async with app.state.backlog_semaphore:
+                task = await app.state.db.get_task(task_id)
+                if task is None or task.status != "Backlog":
+                    return
+                task.readiness = "reviewing"
+                task.updated_at = datetime.now(timezone.utc)
+                await app.state.db.upsert_task(task)
+                await app.state.bus.publish({"type": "task_updated", "task_id": task_id})
+
+                start_log = {
+                    "event_type": "CARD_LOG",
+                    "log_id": str(uuid4()),
+                    "kanban_id": task.task_id,
+                    "run_id": task.run_id or "backlog-review",
+                    "node_id": "backlog_agent_node",
+                    "provider": "backlog-agent",
+                    "channel": "system",
+                    "text": "Evaluating task Definition of Ready...",
+                    "ts": datetime.now(timezone.utc).isoformat(),
+                }
+                await app.state.db.append_card_log(start_log)
+                await app.state.bus.publish(start_log)
+
+                agent = BacklogAgent(execute_read_only, project_root, max_retries=1)
+                all_tasks = await app.state.db.list_tasks()
+                try:
+                    review = await agent.evaluate_task(task, existing_tasks=all_tasks)
+                except Exception as exc:
+                    review = BacklogReview(
+                        readiness="error",
+                        summary=f"Backlog evaluation error: {exc}",
+                        reviewed_at=datetime.now(timezone.utc),
+                        review_attempts=(task.backlog_review.review_attempts if task.backlog_review else 0) + 1,
+                    )
+
+                latest = await app.state.db.get_task(task_id)
+                if latest is None or latest.status != "Backlog":
+                    return
+
+                prior_answered = (
+                    list(latest.backlog_review.answered_questions)
+                    if latest.backlog_review is not None
+                    else []
+                )
+                if prior_answered:
+                    review.answered_questions = _merge_answered_questions(
+                        prior_answered, review.answered_questions
+                    )
+
+                if review.readiness == "needs_clarification" and review.questions:
+                    async def _pm_triage_planner(prompt: str) -> str:
+                        text, _, _ = await execute_read_only(prompt)
+                        return text
+
+                    pm_triage = ProjectManager(planner=_pm_triage_planner, workspace=project_root)
+                    triage_result = await pm_triage.triage_questions(
+                        latest,
+                        list(review.questions),
+                        board_tasks=all_tasks,
+                    )
+                    if triage_result.resolved_answers:
+                        review.answered_questions = _merge_answered_questions(
+                            review.answered_questions,
+                            triage_result.resolved_answers,
+                        )
+                        clarification_lines = ["PM Auto-Clarifications:"]
+                        for qa in triage_result.resolved_answers:
+                            ev = f" (evidence: {qa.evidence})" if qa.evidence else ""
+                            clarification_lines.append(f"- Q: {qa.question}\n  A: {qa.answer}{ev}")
+                        clarification_block = "\n".join(clarification_lines)
+                        base_desc = (latest.description or "").rstrip()
+                        latest.description = (
+                            f"{base_desc}\n\n{clarification_block}" if base_desc else clarification_block
+                        )
+                        latest.backlog_review = review
+                        latest.updated_at = datetime.now(timezone.utc)
+                        await app.state.db.upsert_task(latest)
+
+                        try:
+                            rerun_review = await agent.evaluate_task(latest, existing_tasks=all_tasks)
+                        except Exception as exc:
+                            rerun_review = BacklogReview(
+                                readiness="error",
+                                summary=f"Backlog evaluation error: {exc}",
+                                reviewed_at=datetime.now(timezone.utc),
+                                review_attempts=review.review_attempts + 1,
+                            )
+                        rerun_review.answered_questions = _merge_answered_questions(
+                            review.answered_questions,
+                            rerun_review.answered_questions,
+                        )
+                        if rerun_review.readiness == "needs_clarification":
+                            resolved_keys = {qa.question.strip() for qa in triage_result.resolved_answers}
+                            merged_questions = list(triage_result.human_questions)
+                            seen_q = {q.strip() for q in merged_questions}
+                            for q in rerun_review.questions:
+                                q_stripped = q.strip()
+                                if q_stripped and q_stripped not in resolved_keys and q_stripped not in seen_q:
+                                    merged_questions.append(q)
+                                    seen_q.add(q_stripped)
+                            rerun_review.questions = merged_questions
+                        review = rerun_review
+                    else:
+                        review.questions = list(triage_result.human_questions)
+
+                latest.backlog_review = review
+                latest.readiness = review.readiness
+                latest.updated_at = datetime.now(timezone.utc)
+
+                done_log = {
+                    "event_type": "CARD_LOG",
+                    "log_id": str(uuid4()),
+                    "kanban_id": latest.task_id,
+                    "run_id": latest.run_id or "backlog-review",
+                    "node_id": "backlog_agent_node",
+                    "provider": "backlog-agent",
+                    "channel": "system",
+                    "text": f"Backlog review finished: {review.readiness}",
+                    "ts": datetime.now(timezone.utc).isoformat(),
+                }
+                await app.state.db.append_card_log(done_log)
+                await app.state.bus.publish(done_log)
+
+                if review.readiness == "ready" and latest.auto_promote:
+                    if latest.run_id and latest.run_id in app.state.active_runs:
+                        return
+                    latest.status = "Planning"
+                    review.auto_promoted = True
+                    latest = _start_task_run(latest)
+                    await app.state.db.upsert_task(latest)
+                    await app.state.bus.publish({"type": "task_updated", "task_id": latest.task_id})
+                    launch(
+                        app.state.orchestrator.start(
+                            latest.run_id,
+                            latest.description or latest.title,
+                            kanban_id=latest.task_id,
+                        ),
+                        latest.run_id,
+                    )
+                    if latest.intake_thread_id and await app.state.db.get_intake_thread(latest.intake_thread_id):
+                        await app.state.db.append_intake_message(
+                            IntakeMessage(
+                                thread_id=latest.intake_thread_id,
+                                role="system",
+                                content=f"Task '{latest.title}' passed Definition of Ready and was promoted to Planning.",
+                                related_task_id=latest.task_id,
+                            )
+                        )
+                        await app.state.bus.publish(
+                            {"type": "intake_updated", "thread_id": latest.intake_thread_id}
+                        )
+                else:
+                    await app.state.db.upsert_task(latest)
+                    await app.state.bus.publish({"type": "task_updated", "task_id": latest.task_id})
+                    if (
+                        review.readiness == "needs_clarification"
+                        and latest.intake_thread_id
+                        and review.questions
+                        and await app.state.db.get_intake_thread(latest.intake_thread_id)
+                    ):
+                        await app.state.db.append_intake_message(
+                            IntakeMessage(
+                                thread_id=latest.intake_thread_id,
+                                role="assistant",
+                                content=f"Clarification needed for '{latest.title}':",
+                                open_questions=list(review.questions),
+                                related_task_id=latest.task_id,
+                            )
+                        )
+                        await app.state.bus.publish(
+                            {"type": "intake_updated", "thread_id": latest.intake_thread_id}
+                        )
+        finally:
+            app.state.active_backlog_reviews.discard(task_id)
+
+    def _schedule_backlog_review(task_id: str) -> None:
+        if task_id in app.state.active_backlog_reviews:
+            return
+        app.state.active_backlog_reviews.add(task_id)
+        launch(_run_backlog_review(task_id))
+
     @app.post("/api/tasks", status_code=201)
     async def create_task(payload: dict[str, Any]):
         data = dict(payload)
         auto_start = data.pop("auto_start", False)
+        auto_groom = data.pop("auto_groom", True)
         if not isinstance(auto_start, bool):
             raise HTTPException(status_code=422, detail="auto_start must be a boolean")
+        if not isinstance(auto_groom, bool):
+            raise HTTPException(status_code=422, detail="auto_groom must be a boolean")
         try:
             task = KanbanTask.model_validate(data)
         except ValidationError as exc:
@@ -1088,18 +1439,21 @@ def create_app(
             raise HTTPException(status_code=422, detail="Run id is assigned by the server")
         if await app.state.db.get_task(task.task_id):
             raise HTTPException(status_code=409, detail="Task already exists")
-        if auto_start or task.status == "Running":
-            task.run_id = str(uuid4())
-            task.status = "Running"
+        if auto_start or task.status in ("Planning", "Running"):
+            task = _start_task_run(task)
+            if auto_start and task.status == "Backlog":
+                task.status = "Running"
         await app.state.db.upsert_task(task)
         await app.state.bus.publish({"type": "task_updated", "task_id": task.task_id})
-        if task.status == "Running":
+        if task.status in ("Planning", "Running") and task.run_id:
             launch(
                 app.state.orchestrator.start(
                     task.run_id, task.description or task.title, kanban_id=task.task_id
                 ),
                 task.run_id,
             )
+        elif task.status == "Backlog" and auto_groom:
+            _schedule_backlog_review(task.task_id)
         return task
 
     @app.patch("/api/tasks/{task_id}")
@@ -1114,6 +1468,8 @@ def create_app(
         if changes.get("status") == "Done" and task.status != "Done":
             raise HTTPException(status_code=409, detail="Tasks must be approved before completion")
         previous_status = task.status
+        previous_title = task.title
+        previous_description = task.description
         try:
             task = KanbanTask.model_validate(
                 {**task.model_dump(), **changes, "task_id": task_id,
@@ -1121,20 +1477,433 @@ def create_app(
             )
         except ValidationError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-        start = previous_status != "Running" and task.status == "Running"
+        start = (
+            (task.status == "Planning" and (previous_status != "Planning" or not task.run_id))
+            or (task.status == "Running" and previous_status not in ("Planning", "Running"))
+        )
         if start:
-            if task.run_id in app.state.active_runs:
-                raise HTTPException(status_code=409, detail="Previous run is still executing")
-            task.run_id = str(uuid4())
+            task = _start_task_run(task)
+        edited_in_backlog = (
+            task.status == "Backlog"
+            and (task.title != previous_title or task.description != previous_description)
+        )
+        if edited_in_backlog:
+            task.readiness = "unreviewed"
         await app.state.db.upsert_task(task)
         await app.state.bus.publish({"type": "task_updated", "task_id": task_id})
-        if start:
+        if start and task.run_id:
             launch(
                 app.state.orchestrator.start(
                     task.run_id, task.description or task.title, kanban_id=task.task_id
                 ),
                 task.run_id,
             )
+        elif edited_in_backlog:
+            _schedule_backlog_review(task.task_id)
+        return task
+
+    @app.get("/api/intake/providers")
+    async def list_intake_providers():
+        containers = await app.state.db.list_containers()
+        capabilities = await app.state.db.list_capabilities()
+        provider_models = await app.state.db.list_provider_models()
+
+        meta_by_id = {m["provider_id"].lower(): m for m in SERVICE_PROVIDER_METADATA}
+        models_by_provider: dict[str, list[dict[str, Any]]] = {}
+        for pm in provider_models:
+            pid = pm.provider_id.lower()
+            if pid == "tavily" or not pm.is_llm or not pm.available:
+                continue
+            models_by_provider.setdefault(pid, []).append(
+                {
+                    "model_id": pm.model_id,
+                    "display_name": pm.display_name or pm.model_id,
+                    "available": pm.available,
+                    "is_llm": pm.is_llm,
+                }
+            )
+
+        providers_map: dict[str, dict[str, Any]] = {}
+        for item in containers:
+            if _is_swarm_container(item) or _is_non_llm_container(item, capabilities):
+                continue
+            sp_id = _infer_service_provider(item)
+            if sp_id == "tavily":
+                continue
+            meta = meta_by_id.get(sp_id)
+            display_name = meta.get("display_name", sp_id) if meta else sp_id
+            entry = providers_map.setdefault(
+                sp_id,
+                {
+                    "provider_id": sp_id,
+                    "display_name": display_name,
+                    "status": "active" if item.active else "inactive",
+                    "active": item.active,
+                    "default_model": item.model,
+                    "models": list(models_by_provider.get(sp_id, [])),
+                },
+            )
+            if item.active:
+                entry["active"] = True
+                entry["status"] = "active"
+            if item.model and not any(m["model_id"] == item.model for m in entry["models"]):
+                entry["models"].append(
+                    {
+                        "model_id": item.model,
+                        "display_name": item.model,
+                        "available": True,
+                        "is_llm": True,
+                    }
+                )
+            if not entry["default_model"] and item.model:
+                entry["default_model"] = item.model
+
+        pm_ranked = _select_pm_containers(containers, capabilities, provider_models)
+        default_provider_id = (
+            _infer_service_provider(pm_ranked[0])
+            if pm_ranked
+            else next(iter(providers_map), None)
+        )
+        default_model = (
+            pm_ranked[0].model
+            if pm_ranked
+            else (
+                providers_map[default_provider_id]["default_model"]
+                if default_provider_id in providers_map
+                else None
+            )
+        )
+        return {
+            "providers": list(providers_map.values()),
+            "default_provider_id": default_provider_id,
+            "default_model": default_model,
+        }
+
+    @app.get("/api/intake/threads")
+    async def list_intake_threads():
+        threads = await app.state.db.list_intake_threads()
+        if not threads:
+            default_thread = await app.state.db.upsert_intake_thread(IntakeThread(title="Workspace Intake"))
+            threads = [default_thread]
+        return {"threads": threads}
+
+    @app.post("/api/intake/threads", status_code=201)
+    async def create_intake_thread(payload: dict[str, Any]):
+        data = dict(payload or {})
+        try:
+            thread = IntakeThread.model_validate(data)
+        except ValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        await app.state.db.upsert_intake_thread(thread)
+        return thread
+
+    @app.get("/api/intake/threads/{thread_id}")
+    async def get_intake_thread(thread_id: str):
+        thread = await app.state.db.get_intake_thread(thread_id)
+        if thread is None:
+            raise HTTPException(status_code=404, detail="Intake thread not found")
+        messages = await app.state.db.list_intake_messages(thread_id)
+        return {"thread": thread, "messages": messages}
+
+    @app.patch("/api/intake/threads/{thread_id}")
+    async def update_intake_thread(thread_id: str, changes: dict[str, Any]):
+        thread = await app.state.db.get_intake_thread(thread_id)
+        if thread is None:
+            raise HTTPException(status_code=404, detail="Intake thread not found")
+        allowed = {k: v for k, v in changes.items() if k in {"title", "provider_id", "model", "grill_mode"}}
+        try:
+            updated = IntakeThread.model_validate(
+                {**thread.model_dump(), **allowed, "thread_id": thread_id, "updated_at": datetime.now(timezone.utc)}
+            )
+        except ValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        await app.state.db.upsert_intake_thread(updated)
+        return updated
+
+    @app.post("/api/intake/threads/{thread_id}/messages")
+    async def post_intake_message(thread_id: str, payload: dict[str, Any]):
+        thread = await app.state.db.get_intake_thread(thread_id)
+        if thread is None:
+            raise HTTPException(status_code=404, detail="Intake thread not found")
+        content = str(payload.get("content") or "").strip()
+        raw_attachments = payload.get("attachments")
+        raw_question_answers = payload.get("question_answers")
+        question_answers: list[QuestionAnswer] = []
+        if raw_question_answers is not None:
+            if not isinstance(raw_question_answers, list):
+                raise HTTPException(status_code=422, detail="question_answers must be a list")
+            try:
+                question_answers = [
+                    qa if isinstance(qa, QuestionAnswer) else QuestionAnswer.model_validate(qa)
+                    for qa in raw_question_answers
+                ]
+            except Exception as exc:
+                raise HTTPException(status_code=422, detail=f"Invalid question_answers: {exc}") from exc
+
+        if not content and not raw_attachments and not question_answers:
+            raise HTTPException(
+                status_code=422,
+                detail="content, attachments, or question_answers must not be empty",
+            )
+
+        provider_id = payload.get("provider_id", thread.provider_id)
+        model = payload.get("model", thread.model)
+        grill_mode = bool(payload.get("grill_mode", thread.grill_mode))
+
+        try:
+            attachments = normalize_attachments(raw_attachments, project_root)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        existing_messages = await app.state.db.list_intake_messages(thread_id)
+        by_message_id = {m.message_id: m for m in existing_messages}
+        updated_source_map: dict[str, IntakeMessage] = {}
+        for qa in question_answers:
+            if not qa.source_message_id:
+                continue
+            source_msg = by_message_id.get(qa.source_message_id)
+            if source_msg is None:
+                continue
+            q_norm = qa.question.strip()
+            replaced = False
+            for idx, existing_qa in enumerate(source_msg.question_answers):
+                if existing_qa.question.strip() == q_norm:
+                    source_msg.question_answers[idx] = qa
+                    replaced = True
+                    break
+            if not replaced:
+                source_msg.question_answers.append(qa)
+            updated_source_map[source_msg.message_id] = source_msg
+
+        updated_source_messages: list[IntakeMessage] = []
+        for source_msg in updated_source_map.values():
+            await app.state.db.update_intake_message(source_msg)
+            updated_source_messages.append(source_msg)
+
+        user_msg = IntakeMessage(
+            thread_id=thread_id,
+            role="user",
+            content=content,
+            provider_id=provider_id,
+            model=model,
+            attachments=attachments,
+            question_answers=question_answers,
+        )
+        await app.state.db.append_intake_message(user_msg)
+
+        updated_tasks_by_id: dict[str, KanbanTask] = {}
+        forwarded_task_ids: set[str] = set()
+        grouped_qas: dict[str, list[QuestionAnswer]] = {}
+        for qa in question_answers:
+            tid = (qa.related_task_id or "").strip()
+            if tid:
+                grouped_qas.setdefault(tid, []).append(qa)
+
+        for tid, qa_list in grouped_qas.items():
+            target = await app.state.db.get_task(tid)
+            if target is not None and target.status == "Backlog":
+                qa_block = "\n\n".join(
+                    f"Q: {qa.question.strip()}\nA: {qa.answer.strip()}" for qa in qa_list
+                )
+                target.description = (
+                    f"{target.description}\n\nClarifications:\n{qa_block}".strip()
+                    if target.description
+                    else f"Clarifications:\n{qa_block}"
+                )
+                if target.backlog_review is None:
+                    target.backlog_review = BacklogReview()
+                target.backlog_review.answered_questions = _merge_answered_questions(
+                    target.backlog_review.answered_questions, qa_list
+                )
+                target.readiness = "unreviewed"
+                target.updated_at = datetime.now(timezone.utc)
+                await app.state.db.upsert_task(target)
+                await app.state.bus.publish({"type": "task_updated", "task_id": target.task_id})
+                _schedule_backlog_review(target.task_id)
+                forwarded_task_ids.add(tid)
+                updated_tasks_by_id[tid] = target
+
+        history = await app.state.db.list_intake_messages(thread_id)
+        board_tasks = await app.state.db.list_tasks()
+        agent = IntakeAgent(execute_read_only, project_root)
+        result = await agent.respond(
+            history,
+            board_tasks=board_tasks,
+            grill_mode=grill_mode,
+            provider_id=provider_id,
+            model=model,
+            attachments=attachments,
+            question_answers=question_answers,
+        )
+
+        for clar in result.clarifications:
+            tid = clar.get("task_id")
+            summary = clar.get("answer_summary")
+            if not tid or not summary or tid in forwarded_task_ids:
+                continue
+            target = await app.state.db.get_task(tid)
+            if target is not None and target.status == "Backlog":
+                target.description = (
+                    f"{target.description}\n\nClarification:\n{summary}".strip()
+                    if target.description
+                    else f"Clarification:\n{summary}"
+                )
+                target.readiness = "unreviewed"
+                target.updated_at = datetime.now(timezone.utc)
+                await app.state.db.upsert_task(target)
+                await app.state.bus.publish({"type": "task_updated", "task_id": target.task_id})
+                _schedule_backlog_review(target.task_id)
+                updated_tasks_by_id[tid] = target
+
+        assistant_msg = IntakeMessage(
+            thread_id=thread_id,
+            role="assistant",
+            content=result.reply,
+            provider_id=result.provider_id or provider_id,
+            model=result.model or model,
+            proposed_tasks=result.proposed_tasks,
+            open_questions=result.open_questions,
+            readiness_score=result.readiness_score,
+        )
+        await app.state.db.append_intake_message(assistant_msg)
+
+        thread.provider_id = provider_id
+        thread.model = model
+        thread.grill_mode = grill_mode
+        thread.updated_at = datetime.now(timezone.utc)
+        await app.state.db.upsert_intake_thread(thread)
+        await app.state.bus.publish({"type": "intake_updated", "thread_id": thread_id})
+
+        return {
+            "thread": thread,
+            "user_message": user_msg,
+            "assistant_message": assistant_msg,
+            "updated_tasks": list(updated_tasks_by_id.values()),
+            "updated_source_messages": updated_source_messages,
+        }
+
+    @app.post("/api/intake/threads/{thread_id}/commit-tasks")
+    async def commit_intake_tasks(thread_id: str, payload: dict[str, Any]):
+        thread = await app.state.db.get_intake_thread(thread_id)
+        if thread is None:
+            raise HTTPException(status_code=404, detail="Intake thread not found")
+        message_id = str(payload.get("message_id") or "").strip()
+        if not message_id:
+            raise HTTPException(status_code=422, detail="message_id is required")
+        messages = await app.state.db.list_intake_messages(thread_id)
+        target_msg = next((m for m in messages if m.message_id == message_id), None)
+        if target_msg is None:
+            raise HTTPException(status_code=404, detail="Intake message not found")
+
+        raw_proposal_ids = payload.get("proposal_ids")
+        proposal_ids = set(raw_proposal_ids) if raw_proposal_ids is not None else None
+        overrides = payload.get("overrides") or {}
+        auto_promote = bool(payload.get("auto_promote", True))
+
+        created_tasks: list[KanbanTask] = []
+        updated_proposals: list[ProposedTask] = []
+        for prop in target_msg.proposed_tasks:
+            if proposal_ids is not None and prop.proposal_id not in proposal_ids:
+                updated_proposals.append(prop)
+                continue
+            if prop.added_task_id:
+                existing = await app.state.db.get_task(prop.added_task_id)
+                if existing is not None:
+                    created_tasks.append(existing)
+                    updated_proposals.append(prop)
+                    continue
+            ov = overrides.get(prop.proposal_id) or {}
+            title = str(ov.get("title") or prop.title).strip()
+            description = str(ov.get("description") if "description" in ov else prop.description).strip()
+            ac = ov.get("acceptance_criteria", prop.acceptance_criteria)
+            if isinstance(ac, list) and ac:
+                ac_block = "\n".join(f"- {c}" for c in ac if str(c).strip())
+                if ac_block and "Acceptance Criteria:" not in description:
+                    description = f"{description}\n\nAcceptance Criteria:\n{ac_block}".strip()
+            new_task = KanbanTask(
+                title=title,
+                description=description,
+                status="Backlog",
+                auto_promote=auto_promote,
+                intake_thread_id=thread_id,
+            )
+            await app.state.db.upsert_task(new_task)
+            await app.state.bus.publish({"type": "task_updated", "task_id": new_task.task_id})
+            _schedule_backlog_review(new_task.task_id)
+            created_tasks.append(new_task)
+            updated_proposals.append(prop.model_copy(update={"added_task_id": new_task.task_id}))
+
+        target_msg = target_msg.model_copy(update={"proposed_tasks": updated_proposals})
+        await app.state.db.update_intake_message(target_msg)
+        await app.state.bus.publish({"type": "intake_updated", "thread_id": thread_id})
+        return {"tasks": created_tasks, "message": target_msg}
+
+    @app.post("/api/tasks/{task_id}/groom")
+    async def groom_task(task_id: str):
+        task = await app.state.db.get_task(task_id)
+        if task is None:
+            raise HTTPException(status_code=404, detail="Task not found")
+        if task.status != "Backlog":
+            raise HTTPException(status_code=409, detail="Only Backlog tasks can be groomed")
+        if task_id in app.state.active_backlog_reviews:
+            raise HTTPException(status_code=409, detail="Backlog review already in progress")
+        _schedule_backlog_review(task_id)
+        return task
+
+    @app.post("/api/tasks/{task_id}/clarify")
+    async def clarify_task(task_id: str, request: TaskClarifyRequest):
+        task = await app.state.db.get_task(task_id)
+        if task is None:
+            raise HTTPException(status_code=404, detail="Task not found")
+        has_questions = bool(task.backlog_review and task.backlog_review.questions)
+        if task.status in ("Planning", "Running", "DoD Audit", "Done"):
+            raise HTTPException(status_code=409, detail="Only Backlog tasks can be clarified")
+        if task.status in ("Failed", "Review") and not has_questions:
+            raise HTTPException(status_code=409, detail="Only Backlog tasks can be clarified")
+        if task.status in ("Failed", "Review") and has_questions:
+            task.status = "Backlog"
+
+        answer = (request.answer or "").strip()
+        note = (request.note or "").strip()
+        now = datetime.now(timezone.utc)
+        qas = [
+            qa.model_copy(update={"answered_at": qa.answered_at or now})
+            for qa in request.question_answers
+            if qa.question.strip() and qa.answer.strip()
+        ]
+        if not answer and not note and not qas:
+            raise HTTPException(
+                status_code=422,
+                detail="answer, note, or question_answers must not be empty",
+            )
+
+        parts: list[str] = []
+        if qas:
+            parts.append(
+                "\n\n".join(f"Q: {qa.question.strip()}\nA: {qa.answer.strip()}" for qa in qas)
+            )
+        if answer:
+            parts.append(answer)
+        if note:
+            parts.append(f"Note: {note}" if (qas or answer) else note)
+        clarification_block = "\n\n".join(parts)
+
+        task.description = (
+            f"{task.description}\n\nClarifications:\n{clarification_block}".strip()
+            if task.description
+            else f"Clarifications:\n{clarification_block}"
+        )
+        if task.backlog_review is None:
+            task.backlog_review = BacklogReview()
+        if qas:
+            task.backlog_review.answered_questions = _merge_answered_questions(
+                task.backlog_review.answered_questions, qas
+            )
+        task.readiness = "unreviewed"
+        task.updated_at = datetime.now(timezone.utc)
+        await app.state.db.upsert_task(task)
+        await app.state.bus.publish({"type": "task_updated", "task_id": task.task_id})
+        _schedule_backlog_review(task.task_id)
         return task
 
     @app.post("/api/run", status_code=202)

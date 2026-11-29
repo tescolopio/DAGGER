@@ -4,10 +4,18 @@ import type {
   CardLogsResponse,
   DownshiftResponse,
   GraphEvent,
+  IntakeAttachment,
+  IntakeCommitTasksResponse,
+  IntakeProvidersResponse,
+  IntakeSendMessageResponse,
+  IntakeThread,
+  IntakeThreadDetailResponse,
+  IntakeThreadsResponse,
   ModelsResponse,
   ProviderCredentialResponse,
   ProviderLoginResponse,
   ProviderStatus,
+  QuestionAnswer,
   RefreshRegistryResponse,
   RolodexResponse,
   SkillsResponse,
@@ -82,12 +90,99 @@ export const api = {
     const qs = params.toString();
     return request<CardLogsResponse>(`/api/tasks/${encodeURIComponent(taskId)}/logs${qs ? `?${qs}` : ''}`, { signal });
   },
-  createTask: (title: string, description: string, autoStart: boolean) =>
-    request<Task>('/api/tasks', { method: 'POST', body: JSON.stringify({ title, description, auto_start: autoStart }) }),
+  createTask: (
+    title: string,
+    description: string,
+    autoStart: boolean,
+    options?: { autoPromote?: boolean; intakeThreadId?: string | null },
+  ) =>
+    request<Task>('/api/tasks', {
+      method: 'POST',
+      body: JSON.stringify({
+        title,
+        description,
+        auto_start: autoStart,
+        ...(options?.autoPromote !== undefined ? { auto_promote: options.autoPromote } : {}),
+        ...(options?.intakeThreadId !== undefined ? { intake_thread_id: options.intakeThreadId } : {}),
+      }),
+    }),
   updateTask: (id: string, status: TaskStatus) =>
     request<Task>(`/api/tasks/${encodeURIComponent(id)}`, {
       method: 'PATCH',
       body: JSON.stringify({ status }),
+    }),
+  patchTask: (
+    id: string,
+    changes: Partial<{ title: string; description: string; status: TaskStatus; auto_promote: boolean }>,
+  ) =>
+    request<Task>(`/api/tasks/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(changes),
+    }),
+  groomTask: (id: string) =>
+    request<Task>(`/api/tasks/${encodeURIComponent(id)}/groom`, { method: 'POST' }),
+  clarifyTask: (
+    id: string,
+    payload: string | { answer?: string; question_answers?: QuestionAnswer[]; note?: string },
+  ) =>
+    request<Task>(`/api/tasks/${encodeURIComponent(id)}/clarify`, {
+      method: 'POST',
+      body: JSON.stringify(typeof payload === 'string' ? { answer: payload } : payload),
+    }),
+  intakeProviders: () => request<IntakeProvidersResponse>('/api/intake/providers'),
+  intakeThreads: () => request<IntakeThreadsResponse>('/api/intake/threads'),
+  createIntakeThread: (body?: {
+    title?: string;
+    provider_id?: string | null;
+    model?: string | null;
+    grill_mode?: boolean;
+  }) =>
+    request<IntakeThread>('/api/intake/threads', {
+      method: 'POST',
+      body: JSON.stringify(body ?? {}),
+    }),
+  getIntakeThread: (threadId: string) =>
+    request<IntakeThreadDetailResponse>(`/api/intake/threads/${encodeURIComponent(threadId)}`),
+  updateIntakeThread: (
+    threadId: string,
+    body: {
+      title?: string;
+      provider_id?: string | null;
+      model?: string | null;
+      grill_mode?: boolean;
+    },
+  ) =>
+    request<IntakeThread>(`/api/intake/threads/${encodeURIComponent(threadId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+  sendIntakeMessage: (
+    threadId: string,
+    body: {
+      content: string;
+      provider_id?: string | null;
+      model?: string | null;
+      grill_mode?: boolean;
+      attachments?: IntakeAttachment[];
+      question_answers?: QuestionAnswer[];
+    },
+  ) =>
+    request<IntakeSendMessageResponse>(`/api/intake/threads/${encodeURIComponent(threadId)}/messages`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  commitIntakeTasks: (
+    threadId: string,
+    body: {
+      message_id: string;
+      proposal_ids?: string[];
+      overrides?: Record<string, { title?: string; description?: string; acceptance_criteria?: string[] }>;
+      auto_promote?: boolean;
+    },
+  ) =>
+    request<IntakeCommitTasksResponse>(`/api/intake/threads/${encodeURIComponent(threadId)}/commit-tasks`, {
+      method: 'POST',
+      body: JSON.stringify(body),
     }),
   approve: (id: string) => request<Task>(`/api/tasks/${encodeURIComponent(id)}/approve`, { method: 'POST' }),
   refreshRegistry: () => request<RefreshRegistryResponse>('/api/generator/refresh', { method: 'POST' }),
