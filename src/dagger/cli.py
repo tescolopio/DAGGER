@@ -352,5 +352,54 @@ def run(
     asyncio.run(_run(goal))
 
 
+async def _doctor(live: bool, as_json: bool) -> None:
+    from dagger.db import DatabaseManager
+    from dagger.diagnostics import run_system_assessment
+
+    project = paths.resolve_project()
+    data = paths.project_state_dir(project)
+    data.mkdir(parents=True, exist_ok=True)
+    db = DatabaseManager(data / "dagger.sqlite3")
+    await db.initialize()
+    try:
+        report = await run_system_assessment(project, db, live_probes=live)
+    finally:
+        await db.close()
+
+    if as_json:
+        typer.echo(report.model_dump_json(indent=2))
+        return
+
+    typer.echo(f"DAGGER Doctor: {report.overall_status.upper()}")
+    typer.echo(f"Summary: {report.summary}")
+    typer.echo("Providers:")
+    for p in report.providers:
+        typer.echo(
+            f"  - {p.provider}: bin={p.binary_available} auth={p.auth_ok} "
+            f"isolated={p.oauth_isolated} probe={p.probe_status}"
+        )
+    typer.echo("Agent Provisioning:")
+    for ap in report.agent_provisioning:
+        typer.echo(
+            f"  - {ap.profile}: {'PASS' if ap.ok else 'FAIL'} "
+            f"(model={ap.model_resolved}, read_only={ap.read_only_enforced}, cleanup={ap.cleanup_ok})"
+        )
+    typer.echo("Control Plane:")
+    for cp in report.control_plane:
+        typer.echo(f"  - {cp.component}: {'PASS' if cp.ok else 'FAIL'} ({cp.detail})")
+    typer.echo("Invariants:")
+    for inv in report.invariants:
+        typer.echo(f"  - {inv.name}: {'PASS' if inv.ok else 'FAIL'} ({inv.detail})")
+
+
+@app.command()
+def doctor(
+    live: bool = typer.Option(False, "--live", help="Run bounded read-only round-trip probes against active providers."),
+    as_json: bool = typer.Option(False, "--json", help="Output the full assessment report as JSON."),
+) -> None:
+    """Run DAGGER system health and architectural invariant diagnostics."""
+    asyncio.run(_doctor(live=live, as_json=as_json))
+
+
 if __name__ == "__main__":
     app()

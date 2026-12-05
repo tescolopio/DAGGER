@@ -156,9 +156,39 @@ async def test_generator_discovers_vault_containers_and_rolodex_and_downshift(
             export_dir=tmp_path / "containers",
             job_store_path=tmp_path / "scheduler.sqlite3",
         )
-        with patch.object(gen, "_probe_local", new=AsyncMock(return_value=[])), patch.object(
-            gen, "discover_web", new=AsyncMock(return_value=[])
-        ), patch.object(gen, "_command", new=AsyncMock(return_value=(False, ""))):
+        from dagger.providers.discovery import DiscoveryResult
+        from dagger.schema import AvailableModel
+
+        async def _fake_discover(provider_id: str, **_kwargs):
+            if provider_id == "groq":
+                return DiscoveryResult(
+                    provider_id="groq",
+                    status="configured",
+                    models=[
+                        AvailableModel(
+                            provider_id="groq",
+                            model_id="llama-3.3-70b-versatile",
+                            display_name="Llama 3.3",
+                            is_llm=True,
+                        ),
+                        AvailableModel(
+                            provider_id="groq",
+                            model_id="llama-3.1-8b-instant",
+                            display_name="Llama 3.1 8B",
+                            is_llm=True,
+                        ),
+                    ],
+                )
+            if provider_id == "tavily":
+                return DiscoveryResult(provider_id="tavily", status="configured", models=[])
+            return DiscoveryResult(provider_id=provider_id, status="missing_binary", models=[])
+
+        with (
+            patch.object(gen, "_probe_local", new=AsyncMock(return_value=[])),
+            patch.object(gen, "discover_web", new=AsyncMock(return_value=[])),
+            patch.object(gen, "_command", new=AsyncMock(return_value=(False, ""))),
+            patch("dagger.agents.generator.discover_provider_models", new=AsyncMock(side_effect=_fake_discover)),
+        ):
             containers = await gen.refresh_catalog()
 
         ids = {c.container_id for c in containers}

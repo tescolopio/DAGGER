@@ -487,6 +487,17 @@ def create_app(
             "healthy_providers": sorted({item.provider for item in capabilities if item.healthy}),
         }
 
+    @app.get("/api/system/health-audit")
+    async def system_health_audit(live: bool = False):
+        from dagger.diagnostics import run_system_assessment
+
+        report = await run_system_assessment(
+            app.state.workspace_root,
+            app.state.db,
+            live_probes=live,
+        )
+        return report.model_dump(mode="json")
+
     @app.get("/api/capabilities")
     async def capabilities():
         return await app.state.db.list_capabilities()

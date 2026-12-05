@@ -313,8 +313,9 @@ class CopilotCliRunner(_CliRunner):
             # Deny rules take precedence over allow rules in Copilot.
             for denied in ("write", "shell", *(f"{server}({s})" for s in mcp.mutating_suffixes())):
                 args += ["--deny-tool", denied]
-        if container.model:
-            args += ["--model", container.model]
+        model = (container.model or "").strip()
+        if model and model.lower() not in {"default", "auto"}:
+            args += ["--model", model]
         return args
 
 
