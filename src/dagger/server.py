@@ -105,6 +105,17 @@ class DownshiftRequest(BaseModel):
     target_container_id: str | None = None
 
 
+class ContainerUpdateRequest(BaseModel):
+    active: bool | None = None
+    model: str | None = None
+
+
+class BulkToggleContainersRequest(BaseModel):
+    provider: str | None = None
+    read_only: bool | None = None
+    active: bool
+
+
 _PM_ROLE_PRIORITY: dict[str, int] = {
     "architect": 0,
     "planner": 0,
@@ -505,6 +516,42 @@ def create_app(
     @app.post("/api/containers", status_code=201)
     async def create_container(container: AgentContainer):
         return await app.state.db.upsert_container(container)
+
+    @app.patch("/api/containers/{container_id}")
+    async def update_container(container_id: str, req: ContainerUpdateRequest):
+        if req.active is None and req.model is None:
+            raise HTTPException(
+                status_code=422,
+                detail="At least one of 'active' or 'model' must be provided",
+            )
+        model_val: str | None = None
+        if req.model is not None:
+            model_val = req.model.strip()
+            if not model_val:
+                raise HTTPException(status_code=422, detail="model must not be blank")
+        updated = await app.state.db.update_container(
+            container_id,
+            active=req.active,
+            model=model_val,
+        )
+        if updated is None:
+            raise HTTPException(status_code=404, detail=f"Unknown container: {container_id}")
+        return {"status": "ok", "container": updated.model_dump(mode="json")}
+
+    @app.post("/api/containers/bulk-toggle")
+    async def bulk_toggle_containers(req: BulkToggleContainersRequest):
+        if req.provider is not None and not req.provider.strip():
+            raise HTTPException(status_code=422, detail="provider must not be blank")
+        updated = await app.state.db.bulk_toggle_containers(
+            active=req.active,
+            provider=req.provider,
+            read_only=req.read_only,
+        )
+        return {
+            "status": "ok",
+            "updated_count": len(updated),
+            "containers": [c.model_dump(mode="json") for c in updated],
+        }
 
     @app.post("/api/generator/refresh")
     async def refresh_catalog():

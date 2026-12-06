@@ -15,6 +15,7 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '../api';
+import ContainerExplorer from './ContainerExplorer';
 import type {
   Agent,
   AvailableModel,
@@ -1208,74 +1209,8 @@ export default function ContainerRegistry({
         )}
       </div>
 
-      {/* Preserved Agent Containers & Endpoint Capabilities */}
-      <div className="registry-heading">
-        <div>
-          <h2>Agent containers</h2>
-          <p>Configured agents and their specializations</p>
-        </div>
-      </div>
-      <div className="agent-grid">
-        {agents.length ? (
-          agents.map(agent => {
-            const serviceProvider = resolveServiceProvider(agent);
-            const avail = getModelAvailability(serviceProvider, agent.model);
-            const badgeClass = avail === 'tool_ready' ? 'ready' : avail;
-            const dotClass =
-              avail === 'ready' || avail === 'tool_ready'
-                ? 'green'
-                : avail === 'unavailable'
-                  ? 'yellow'
-                  : 'muted';
-            const badgeLabel =
-              avail === 'tool_ready'
-                ? 'Tool Ready'
-                : avail === 'ready'
-                  ? 'Model Ready'
-                  : avail === 'unavailable'
-                    ? 'Model Unavailable'
-                    : 'Unverified';
-            return (
-              <article className="panel agent-card" key={agent.container_id}>
-                <div className="agent-card-top">
-                  <div className="agent-icon">
-                    <Bot size={20} />
-                  </div>
-                  <div className="agent-card-badges">
-                    {agent.model && (
-                      <span className={`model-avail-badge ${badgeClass}`}>
-                        <span className={`status-dot ${dotClass}`} />
-                        {badgeLabel}
-                      </span>
-                    )}
-                    <span className="pill">
-                      <span className={`status-dot ${agent.active ? 'green' : 'muted'}`} />{' '}
-                      {agent.active ? 'Active' : 'Inactive'}
-                    </span>
-                  </div>
-                </div>
-                <h2>{agent.name}</h2>
-                <div className="agent-provider">
-                  {serviceProvider}
-                  {agent.model ? ` · ${agent.model}` : ''}
-                </div>
-                <p>{agent.role}</p>
-                <div className="tags">
-                  {agent.strengths?.map(strength => (
-                    <span key={strength}>{strength}</span>
-                  ))}
-                </div>
-              </article>
-            );
-          })
-        ) : (
-          <div className="panel agents-empty">
-            <Bot size={24} />
-            <strong>No agents available</strong>
-            <span>Configured agents will appear here.</span>
-          </div>
-        )}
-      </div>
+      {/* Scannable, Filterable, Grouped Container Registry Explorer */}
+      <ContainerExplorer agents={agents} providers={providers} onReload={onReload} />
 
       <div className="registry-heading" ref={capabilitiesRef}>
         <div>

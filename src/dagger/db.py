@@ -213,6 +213,47 @@ class DatabaseManager:
     async def delete_container(self, container_id: str) -> bool:
         return bool(await self._write("DELETE FROM agent_containers WHERE container_id=?", (container_id,)))
 
+    async def update_container(
+        self,
+        container_id: str,
+        *,
+        active: bool | None = None,
+        model: str | None = None,
+    ) -> AgentContainer | None:
+        container = await self.get_container(container_id)
+        if container is None:
+            return None
+        updates: dict[str, Any] = {}
+        if active is not None:
+            updates["active"] = active
+        if model is not None:
+            updates["model"] = model
+        updated = container.model_copy(update=updates)
+        return await self.upsert_container(updated)
+
+    async def bulk_toggle_containers(
+        self,
+        *,
+        active: bool,
+        provider: str | None = None,
+        read_only: bool | None = None,
+    ) -> list[AgentContainer]:
+        containers = await self.list_containers()
+        normalized_provider = provider.strip().lower() if provider is not None else None
+        updated_containers: list[AgentContainer] = []
+        for container in containers:
+            if normalized_provider is not None and container.provider.lower() != normalized_provider:
+                continue
+            if read_only is not None:
+                is_ro = {
+                    t.strip().lower() for t in container.allowed_tools if t.strip()
+                }.issubset({"read", "search"})
+                if is_ro != read_only:
+                    continue
+            updated = container.model_copy(update={"active": active})
+            updated_containers.append(await self.upsert_container(updated))
+        return updated_containers
+
     async def upsert_capability(self, capability: EndpointCapability) -> EndpointCapability:
         capability = EndpointCapability.model_validate(
             capability.model_dump() if isinstance(capability, EndpointCapability) else capability

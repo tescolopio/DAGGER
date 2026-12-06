@@ -1,5 +1,7 @@
 import type {
   Agent,
+  BulkToggleContainersRequest,
+  BulkToggleContainersResponse,
   Capability,
   CardLogsResponse,
   DownshiftResponse,
@@ -12,6 +14,8 @@ import type {
   IntakeThreadDetailResponse,
   IntakeThreadsResponse,
   ModelsResponse,
+  PatchContainerRequest,
+  PatchContainerResponse,
   ProviderCredentialResponse,
   ProviderLoginResponse,
   ProviderStatus,
@@ -219,6 +223,16 @@ export const api = {
     request<DownshiftResponse>(`/api/containers/${encodeURIComponent(containerId)}/downshift`, {
       method: 'POST',
       body: JSON.stringify(body ?? {}),
+    }),
+  patchContainer: (containerId: string, payload: PatchContainerRequest) =>
+    request<PatchContainerResponse>(`/api/containers/${encodeURIComponent(containerId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  bulkToggleContainers: (payload: BulkToggleContainersRequest) =>
+    request<BulkToggleContainersResponse>('/api/containers/bulk-toggle', {
+      method: 'POST',
+      body: JSON.stringify(payload),
     }),
   toggleAgentActive: (agent: Agent) =>
     request<Agent>('/api/containers', {

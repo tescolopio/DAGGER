@@ -1458,3 +1458,147 @@ def test_backlog_review_pm_triage_preserves_followup_questions_from_rerun(tmp_pa
         ]
         assert assistant_msgs
         assert assistant_msgs[-1]["open_questions"] == ["What retention period is required?"]
+
+
+def test_patch_container_updates_active_and_model_preserving_readonly(client):
+    auditor = {
+        "container_id": "c-auditor-ro",
+        "name": "Read-Only Auditor",
+        "role": "repo_auditor",
+        "provider": "claude",
+        "model": "claude-sonnet-4",
+        "allowed_tools": ["read", "search"],
+        "active": True,
+    }
+    res_create = client.post("/api/containers", json=auditor)
+    assert res_create.status_code == 201
+
+    # Validation errors
+    assert client.patch("/api/containers/c-auditor-ro", json={}).status_code == 422
+    assert client.patch("/api/containers/c-auditor-ro", json={"model": "   "}).status_code == 422
+    assert client.patch("/api/containers/does-not-exist", json={"active": False}).status_code == 404
+
+    # Toggle active=False
+    res_toggle = client.patch("/api/containers/c-auditor-ro", json={"active": False})
+    assert res_toggle.status_code == 200
+    body = res_toggle.json()
+    assert body["status"] == "ok"
+    assert body["container"]["active"] is False
+    assert body["container"]["model"] == "claude-sonnet-4"
+    assert body["container"]["role"] == "repo_auditor"
+    assert body["container"]["allowed_tools"] == ["read", "search"]
+
+    # Update model + active=True in one request
+    res_both = client.patch(
+        "/api/containers/c-auditor-ro",
+        json={"active": True, "model": "claude-opus-4"},
+    )
+    assert res_both.status_code == 200
+    updated = res_both.json()["container"]
+    assert updated["active"] is True
+    assert updated["model"] == "claude-opus-4"
+    assert updated["role"] == "repo_auditor"
+    assert updated["allowed_tools"] == ["read", "search"]
+
+    # Verify persistence via GET /api/containers
+    containers = client.get("/api/containers").json()
+    persisted = next(c for c in containers if c["container_id"] == "c-auditor-ro")
+    assert persisted["active"] is True
+    assert persisted["model"] == "claude-opus-4"
+    assert persisted["allowed_tools"] == ["read", "search"]
+
+
+def test_bulk_toggle_containers_filters_and_preserves_readonly(client):
+    seed = [
+        {
+            "container_id": "bulk-claude-ro",
+            "name": "Claude Auditor",
+            "role": "auditor",
+            "provider": "claude",
+            "model": "claude-sonnet-4",
+            "allowed_tools": ["read", "search"],
+            "active": True,
+        },
+        {
+            "container_id": "bulk-claude-rw",
+            "name": "Claude Engineer",
+            "role": "engineer",
+            "provider": "claude",
+            "model": "claude-sonnet-4",
+            "allowed_tools": ["read", "search", "edit", "run_command"],
+            "active": True,
+        },
+        {
+            "container_id": "bulk-gemini-ro",
+            "name": "Gemini Auditor",
+            "role": "auditor",
+            "provider": "gemini",
+            "model": "gemini-2.5-pro",
+            "allowed_tools": ["read"],
+            "active": True,
+        },
+    ]
+    for item in seed:
+        assert client.post("/api/containers", json=item).status_code == 201
+
+    all_containers = client.get("/api/containers").json()
+    expected_claude_ids = {
+        c["container_id"] for c in all_containers if c["provider"].lower() == "claude"
+    }
+    expected_ro_ids = {
+        c["container_id"]
+        for c in all_containers
+        if {t.strip().lower() for t in c["allowed_tools"] if t.strip()}.issubset(
+            {"read", "search"}
+        )
+    }
+    expected_claude_rw_ids = {
+        c["container_id"]
+        for c in all_containers
+        if c["provider"].lower() == "claude"
+        and not {t.strip().lower() for t in c["allowed_tools"] if t.strip()}.issubset(
+            {"read", "search"}
+        )
+    }
+
+    # Filter by provider (case-insensitive)
+    res_prov = client.post(
+        "/api/containers/bulk-toggle",
+        json={"provider": "CLAUDE", "active": False},
+    )
+    assert res_prov.status_code == 200
+    prov_body = res_prov.json()
+    assert prov_body["status"] == "ok"
+    assert prov_body["updated_count"] == len(expected_claude_ids)
+    assert {c["container_id"] for c in prov_body["containers"]} == expected_claude_ids
+
+    # Filter by read_only=True
+    res_ro = client.post(
+        "/api/containers/bulk-toggle",
+        json={"read_only": True, "active": True},
+    )
+    assert res_ro.status_code == 200
+    ro_ids = {c["container_id"] for c in res_ro.json()["containers"]}
+    assert ro_ids == expected_ro_ids
+    assert {"bulk-claude-ro", "bulk-gemini-ro"}.issubset(ro_ids)
+    assert "bulk-claude-rw" not in ro_ids
+
+    # Combined filter: provider=claude, read_only=False -> active=True
+    res_combo = client.post(
+        "/api/containers/bulk-toggle",
+        json={"provider": "claude", "read_only": False, "active": True},
+    )
+    assert res_combo.status_code == 200
+    combo_body = res_combo.json()
+    assert combo_body["updated_count"] == len(expected_claude_rw_ids)
+    combo_ids = {c["container_id"] for c in combo_body["containers"]}
+    assert combo_ids == expected_claude_rw_ids
+    assert "bulk-claude-rw" in combo_ids
+    assert all(c["active"] is True for c in combo_body["containers"])
+
+    # Verify read-only boundaries and persistence
+    containers = client.get("/api/containers").json()
+    claude_ro = next(c for c in containers if c["container_id"] == "bulk-claude-ro")
+    assert claude_ro["active"] is True
+    assert claude_ro["role"] == "auditor"
+    assert claude_ro["allowed_tools"] == ["read", "search"]

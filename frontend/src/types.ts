@@ -39,8 +39,34 @@ export interface Agent {
   cost_tier?: string;
   base_url?: string | null;
   strengths?: string[];
+  skills?: string[];
+  allowed_tools?: string[];
+  allowed_write_paths?: string[];
+  system_prompt?: string;
   active: boolean;
   [key: string]: unknown;
+}
+
+export interface PatchContainerRequest {
+  active?: boolean;
+  model?: string | null;
+}
+
+export interface PatchContainerResponse {
+  status: string;
+  container: Agent;
+}
+
+export interface BulkToggleContainersRequest {
+  provider?: string | null;
+  read_only?: boolean | null;
+  active: boolean;
+}
+
+export interface BulkToggleContainersResponse {
+  status: string;
+  updated_count: number;
+  containers: Agent[];
 }
 
 export type DiscoverySource = 'live' | 'curated' | 'fallback' | 'static';
