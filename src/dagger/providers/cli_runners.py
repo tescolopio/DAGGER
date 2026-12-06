@@ -39,6 +39,38 @@ _METERED_ENV_KEYS = (
     "COPILOT_PROVIDER_BASE_URL",
 )
 
+_CLI_RATE_LIMIT_PATTERNS = (
+    "hit a rate limit",
+    "rate limit",
+    "429",
+    "try again in",
+    "quota exceeded",
+    "usage limit",
+)
+_RETRY_AFTER_RE = re.compile(
+    r"(?:try again in|retry after|wait)\s+([^\n.,;]+)",
+    re.IGNORECASE,
+)
+
+
+def _extract_retry_after_text(combined: str) -> str | None:
+    match = _RETRY_AFTER_RE.search(combined)
+    if match:
+        return match.group(1).strip()
+    return None
+
+
+def _raise_if_rate_limited(provider: str, text: str, error: str) -> None:
+    combined = f"{text}\n{error}".strip()
+    lowered = combined.lower()
+    if any(pattern in lowered for pattern in _CLI_RATE_LIMIT_PATTERNS) or any(
+        marker in lowered for marker in _RATE_MARKERS
+    ):
+        err = ProviderRateLimitError(f"{provider} reported a rate limit: {error or text}")
+        err.provider = provider
+        err.retry_after_text = _extract_retry_after_text(combined)
+        raise err
+
 
 def _accepts_mcp_tools(method) -> bool:
     try:
@@ -180,8 +212,7 @@ class _CliRunner(BaseProvider):
                         raise ProviderError(f"{self.executable} timed out after {self.timeout:g}s") from exc
                     text = stdout.decode(errors="replace").strip()
                     error = stderr.decode(errors="replace").strip()
-                    if any(marker in (text + "\n" + error).lower() for marker in _RATE_MARKERS):
-                        raise ProviderRateLimitError(f"{self.executable} reported a rate limit: {error or text}")
+                    _raise_if_rate_limited(self.executable, text, error)
                     if process.returncode:
                         raise_provider_error(f"{self.executable} exited with status {process.returncode}: {error or text}")
                     result_text = self.parse(text, output)
@@ -559,6 +590,12 @@ class AgyCliRunner(_CliRunner):
                 "/swarm Execute non-interactively and strictly stay within allowed_write_paths.\n"
                 + prompt
             )
+        else:
+            effective_prompt = (
+                f"{prompt}\n\n"
+                "[HEADLESS DIRECTIVE] Complete the task and write all files directly in this turn. "
+                "Do NOT spawn background /swarm sub-workers or return early with 'Waiting for the swarm to complete'."
+            )
         model_id = self.normalize_model(container.model)
         args = ["agy", "-p", effective_prompt, "--model", model_id]
         if not is_swarm:
@@ -709,9 +746,7 @@ class AgyCliRunner(_CliRunner):
             if stalled:
                 raise ProviderError("agy inner swarm stalled")
             err = stderr_bytes.decode("utf-8", errors="replace").strip()
-            combined = ("\n".join(lines) + "\n" + err).lower()
-            if any(m in combined for m in _RATE_MARKERS):
-                raise ProviderRateLimitError(err or "agy rate limit")
+            _raise_if_rate_limited(self.executable, "\n".join(lines), err)
             if rc != 0:
                 raise ProviderError(f"agy exited with status {rc}: {err}")
             output_text = self.parse("\n".join(lines), None)

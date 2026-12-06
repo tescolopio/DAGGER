@@ -312,7 +312,10 @@ def test_agy_cli_runner_arguments_and_parse():
     runner = AgyCliRunner()
     container = AgentContainer(name="fast_auditor_agy", role="fast_auditor", provider="agy", model="gemini-4-hydrogen")
     args = runner.arguments(container, "audit this", None)
-    assert args == ["agy", "-p", "audit this", "--model", "gemini-4-hydrogen-low", "--disable-slash-commands", "--dangerously-skip-permissions"]
+    assert args[0:2] == ["agy", "-p"]
+    assert args[2].startswith("audit this")
+    assert "[HEADLESS DIRECTIVE]" in args[2]
+    assert args[3:] == ["--model", "gemini-4-hydrogen-low", "--disable-slash-commands", "--dangerously-skip-permissions"]
     assert "--effort" not in args
     assert runner.parse("  ok  ", None) == "ok"
 
@@ -721,3 +724,236 @@ async def test_db_lazy_card_logs_without_connect(tmp_path):
         assert str(mode_row[0]).lower() == "wal"
     finally:
         await db.close()
+
+
+@pytest.mark.asyncio
+async def test_cli_runner_rate_limit_detection_raises_with_provider_and_retry_after():
+    import sys
+    from dagger.providers.base import ProviderRateLimitError
+    from dagger.providers.cli_runners import ClaudeCliRunner
+    from dagger.schema import AgentContainer, DefinitionOfDone, TaskEnvelope
+
+    class RateLimitedCLI(ClaudeCliRunner):
+        executable = "claude"
+
+        def arguments(self, container, prompt, output):
+            return [
+                sys.executable,
+                "-c",
+                "import sys; print('You hit a rate limit. Please try again in 45 seconds.', file=sys.stderr); sys.exit(1)",
+            ]
+
+    runner = RateLimitedCLI()
+    container = AgentContainer(container_id="c1", name="C1", role="coder", provider="claude")
+    envelope = TaskEnvelope(
+        task_id="m1",
+        run_id="r1",
+        kanban_id="k1",
+        container_id="c1",
+        parent_task_id="m1",
+        prompt="Do",
+        dod=DefinitionOfDone(acceptance_criteria=[]),
+    )
+    with pytest.raises(ProviderRateLimitError) as exc_info:
+        await runner.run(container, envelope)
+    assert exc_info.value.provider == "claude"
+    assert exc_info.value.retry_after_text == "45 seconds"
+
+
+def test_agy_cli_runner_includes_headless_direct_execution_directive():
+    from dagger.providers.cli_runners import AgyCliRunner
+    from dagger.schema import AgentContainer
+
+    runner = AgyCliRunner()
+    container = AgentContainer(container_id="agy_coder", name="Agy", role="coder", provider="agy")
+    args = runner.arguments(container, "Implement feature X", None)
+    prompt_arg = args[args.index("-p") + 1]
+    assert "[HEADLESS DIRECTIVE]" in prompt_arg
+    assert "Waiting for the swarm to complete" in prompt_arg
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_multi_hop_rotation_and_rate_limit_cooldown(tmp_path):
+    from dagger.agents.orchestrator import Orchestrator
+    from dagger.bus import EventBus
+    from dagger.providers.base import ProviderRateLimitError
+    from dagger.schema import AgentContainer, DefinitionOfDone, MilestoneTask
+
+    c1 = AgentContainer(
+        container_id="c_agy",
+        name="Agy",
+        role="coder",
+        provider="agy",
+        allowed_tools=["read", "write"],
+        cost_tier="flat_subscription",
+    )
+    c2 = AgentContainer(
+        container_id="c_claude",
+        name="Claude",
+        role="coder",
+        provider="claude",
+        allowed_tools=["read", "write"],
+        cost_tier="flat_subscription",
+    )
+    c3 = AgentContainer(
+        container_id="c_copilot",
+        name="Copilot",
+        role="coder",
+        provider="copilot",
+        allowed_tools=["read", "write"],
+        cost_tier="flat_subscription",
+    )
+
+    class _FakeDB:
+        async def list_containers(self):
+            return [c1, c2, c3]
+
+        async def list_capabilities(self):
+            return []
+
+        async def list_provider_models(self):
+            return []
+
+        async def get_task(self, kanban_id):
+            return None
+
+        async def upsert_task(self, task):
+            return None
+
+        async def upsert_event(self, event):
+            return None
+
+    called_providers: list[str] = []
+
+    class _FakeRunner:
+        def __init__(self, provider_name: str):
+            self.provider_name = provider_name
+
+        async def run(self, container, envelope, usage_context=None):
+            called_providers.append(self.provider_name)
+            if self.provider_name == "agy":
+                return "I am waiting for the swarm to complete."
+            if self.provider_name == "claude":
+                err = ProviderRateLimitError("429 rate limit")
+                err.provider = "claude"
+                err.retry_after_text = "10s"
+                raise err
+            (tmp_path / "out.txt").write_text("done", encoding="utf-8")
+            return "created out.txt"
+
+    class _FakeRegistry:
+        def get(self, provider_name: str):
+            return _FakeRunner(provider_name)
+
+    orch = Orchestrator(
+        db=_FakeDB(),
+        registry=_FakeRegistry(),
+        project_manager=None,
+        bus=EventBus(),
+        worktree_path=tmp_path,
+        bus_path=tmp_path / ".dagger/bus",
+    )
+    milestone = MilestoneTask(
+        milestone_id="m1",
+        title="Write out.txt",
+        description="Write out.txt",
+        required_skills=["coding"],
+        allowed_write_paths=["out.txt"],
+        dod=DefinitionOfDone(acceptance_criteria=["out.txt exists"], expected_artifacts=["out.txt"]),
+    )
+    out = await orch._work({"run_id": "r1", "kanban_id": "k1", "task": {**milestone.model_dump(), "_hop_count": 0}})
+    assert out == "created out.txt"
+    assert called_providers == ["agy", "claude", "copilot"]
+    assert (tmp_path / "out.txt").read_text(encoding="utf-8") == "done"
+    assert "claude" in orch._rate_limited_providers
+    selected = await orch.select(milestone)
+    assert selected.provider != "claude"
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_dod_failure_context_feeds_into_retry_prompt(tmp_path):
+    from dagger.agents.orchestrator import Orchestrator
+    from dagger.agents.project_manager import CommandEvidence, MilestoneAudit
+    from dagger.bus import EventBus
+    from dagger.schema import AgentContainer, DefinitionOfDone, MilestoneTask
+
+    c1 = AgentContainer(
+        container_id="c_agy",
+        name="Agy",
+        role="coder",
+        provider="agy",
+        allowed_tools=["read", "write"],
+        cost_tier="flat_subscription",
+    )
+
+    class _FakeDB:
+        async def list_containers(self):
+            return [c1]
+
+        async def list_capabilities(self):
+            return []
+
+        async def list_provider_models(self):
+            return []
+
+        async def get_task(self, kanban_id):
+            return None
+
+        async def upsert_task(self, task):
+            return None
+
+        async def upsert_event(self, event):
+            return None
+
+    captured_prompts: list[str] = []
+
+    class _FakeRunner:
+        async def run(self, container, envelope, usage_context=None):
+            captured_prompts.append(envelope.prompt)
+            return "ok"
+
+    class _FakeRegistry:
+        def get(self, provider_name: str):
+            return _FakeRunner()
+
+    class _FakePM:
+        provider = "system"
+
+        async def audit_milestone(self, milestone, worktree, hop, max_hops, run_id=None):
+            return MilestoneAudit(
+                status="DOD_FAILED",
+                remediation_brief="Fix failing test",
+                human_review_required=False,
+                criteria_results=(),
+                artifact_results=(),
+                command_results=(
+                    CommandEvidence(
+                        command="pytest -q",
+                        returncode=1,
+                        passed=False,
+                        stdout="1 failed",
+                        stderr="AssertionError",
+                    ),
+                ),
+            )
+
+    orch = Orchestrator(
+        db=_FakeDB(),
+        registry=_FakeRegistry(),
+        project_manager=_FakePM(),
+        bus=EventBus(),
+        worktree_path=tmp_path,
+        bus_path=tmp_path / ".dagger/bus",
+    )
+    milestone = MilestoneTask(
+        milestone_id="m1",
+        title="Fix test",
+        description="Fix test",
+        required_skills=["coding"],
+        dod=DefinitionOfDone(acceptance_criteria=["pytest passes"]),
+    )
+    await orch._audit({**milestone.model_dump(), "_kanban_id": "k1", "_run_id": "r1"}, hop_count=0)
+    await orch._work({"run_id": "r1", "kanban_id": "k1", "task": {**milestone.model_dump(), "_hop_count": 1}})
+    assert len(captured_prompts) == 1
+    assert "pytest -q" in captured_prompts[0]
+    assert "AssertionError" in captured_prompts[0]

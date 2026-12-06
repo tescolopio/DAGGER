@@ -58,6 +58,8 @@ class Orchestrator:
         self._board_locks: dict[str, asyncio.Lock] = {}
         self._container_limits: dict[str, asyncio.Semaphore] = {}
         self._last_executed_containers: dict[str, Any] = {}
+        self._rate_limited_providers: set[str] = set()
+        self._last_dod_failures: dict[str, str] = {}
         self.graph = build_graph(self._plan, self._work, self._audit, emit=self._emit,
                                  checkpointer=checkpointer, max_hops=self.max_hops)
 
@@ -375,9 +377,11 @@ class Orchestrator:
         containers = [container for container in await self.db.list_containers() if container.active]
         capabilities = await self.db.list_capabilities()
         provider_models = await self._load_provider_models_by_provider()
+        rate_limited = getattr(self, "_rate_limited_providers", set())
         containers = [
             c for c in containers
-            if self._is_container_model_eligible(c, capabilities, provider_models)
+            if c.provider not in rate_limited
+            and self._is_container_model_eligible(c, capabilities, provider_models)
         ]
         if milestone.assigned_container_id:
             containers = [c for c in containers if c.container_id == milestone.assigned_container_id]
@@ -615,6 +619,9 @@ class Orchestrator:
             ),
             "remediation": raw.get("_remediation", ""),
         }
+        dod_failure_ctx = getattr(self, "_last_dod_failures", {}).get(milestone.milestone_id)
+        if dod_failure_ctx:
+            prompt_payload["dod_failure_context"] = dod_failure_ctx
         if matched_skills:
             prompt_payload["matched_skills"] = skill_names
             prompt_payload["skill_guidance"] = format_matched_skills_for_prompt(
@@ -665,19 +672,32 @@ class Orchestrator:
             await asyncio.to_thread(self._materialize_read_only_output, executed_container, milestone, output)
             if not read_only and self._needs_write_capability_failover(milestone, output):
                 tried_ids = {container.container_id, executed_container.container_id}
+                tried_providers = {container.provider, executed_container.provider}
+                rate_limited = getattr(self, "_rate_limited_providers", set())
                 available = await self.db.list_containers()
                 capabilities = await self.db.list_capabilities()
                 provider_models = await self._load_provider_models_by_provider()
-                write_candidates = [
-                    c for c in available
-                    if c.active
-                    and not self._is_read_only_container(c)
-                    and c.container_id not in tried_ids
-                    and self._is_container_model_eligible(c, capabilities, provider_models)
-                ][:2]
+                active_providers = {c.provider for c in available if c.active}
+                write_candidates = []
+                for c in available:
+                    if (
+                        c.active
+                        and not self._is_read_only_container(c)
+                        and c.container_id not in tried_ids
+                        and c.provider not in rate_limited
+                        and c.provider not in tried_providers
+                        and self._is_container_model_eligible(c, capabilities, provider_models)
+                    ):
+                        write_candidates.append(c)
+                        tried_providers.add(c.provider)
+                        if len(write_candidates) >= len(active_providers):
+                            break
                 last_fallback_error: Exception | None = None
                 for fallback_container in write_candidates:
-                    if fallback_container.container_id in tried_ids:
+                    if (
+                        fallback_container.container_id in tried_ids
+                        or fallback_container.provider in getattr(self, "_rate_limited_providers", set())
+                    ):
                         continue
                     tried_ids.add(fallback_container.container_id)
                     await self._emit(
@@ -707,7 +727,7 @@ class Orchestrator:
                             output = await self._run_provider(
                                 fallback_container,
                                 fallback_envelope,
-                                exclude_container_ids=set(tried_ids),
+                                exclude_container_ids=tried_ids - {fallback_container.container_id},
                                 require_write_capable=True,
                             )
                         else:
@@ -789,11 +809,15 @@ class Orchestrator:
         exclude_container_ids: set[str] | None = None,
         require_write_capable: bool = False,
     ) -> str:
-        candidates = [container]
+        rate_limited = getattr(self, "_rate_limited_providers", set())
         available = await self.db.list_containers()
         capabilities = await self.db.list_capabilities()
         provider_models = await self._load_provider_models_by_provider()
+        active_providers = {c.provider for c in available if c.active} | {container.provider}
+        require_read_only = self._is_read_only_container(container)
+        candidates = [container]
         seen_ids = {container.container_id} | set(exclude_container_ids or ())
+        seen_providers: set[str] = {container.provider}
         for name in container.fallback_providers:
             # A fallback uses its own explicit credentials, model and cost tier.
             for c in available:
@@ -801,20 +825,30 @@ class Orchestrator:
                     c.active
                     and (c.container_id == name or c.provider == name)
                     and c.container_id not in seen_ids
+                    and c.provider not in rate_limited
+                    and c.provider not in seen_providers
                     and (not require_write_capable or not self._is_read_only_container(c))
+                    and (not require_read_only or self._is_read_only_container(c))
                     and self._is_container_model_eligible(c, capabilities, provider_models)
                 ):
                     candidates.append(c)
                     seen_ids.add(c.container_id)
+                    seen_providers.add(c.provider)
         for c in available:
+            if len(candidates) >= len(active_providers):
+                break
             if (
                 c.active
                 and c.container_id not in seen_ids
+                and c.provider not in rate_limited
+                and c.provider not in seen_providers
                 and (not require_write_capable or not self._is_read_only_container(c))
+                and (not require_read_only or self._is_read_only_container(c))
                 and self._is_container_model_eligible(c, capabilities, provider_models)
             ):
                 candidates.append(c)
                 seen_ids.add(c.container_id)
+                seen_providers.add(c.provider)
         last_error = None
         for index, candidate in enumerate(candidates):
             if index:
@@ -930,8 +964,25 @@ class Orchestrator:
                         self._last_executed_containers[envelope.task_id] = candidate
                     return result
             except (ProviderRateLimitError, RuntimeError, ValueError, OSError, asyncio.TimeoutError) as exc:
-                if type(exc).__name__ == "ProviderError":
-                    msg = str(exc).lower()
+                msg = str(exc).lower()
+                if isinstance(exc, ProviderRateLimitError) or (
+                    "not a rate limit" not in msg
+                    and any(
+                        m in msg
+                        for m in (
+                            "429",
+                            "rate limit",
+                            "rate_limit",
+                            "rate limited",
+                            "too many requests",
+                            "quota exceeded",
+                            "usage limit",
+                        )
+                    )
+                ):
+                    if hasattr(self, "_rate_limited_providers"):
+                        self._rate_limited_providers.add(candidate.provider)
+                elif type(exc).__name__ == "ProviderError":
                     if not any(m in msg for m in (
                         "status 41", "exit 41", "exit code 41", "could not start", "timed out",
                         "auth", "not found", "missing", "login", "unauthorized",
@@ -991,6 +1042,21 @@ class Orchestrator:
         )
         await self._update_milestone(task["_kanban_id"], milestone.milestone_id,
                                      status="passed" if result.status == "DOD_PASSED" else "failed")
+        if hasattr(self, "_last_dod_failures"):
+            if result.status == "DOD_PASSED":
+                self._last_dod_failures.pop(milestone.milestone_id, None)
+            else:
+                failed_parts: list[str] = []
+                for cmd_ev in getattr(result, "command_results", None) or getattr(result, "commands", ()) or ():
+                    if not getattr(cmd_ev, "passed", True):
+                        part = f"$ {cmd_ev.command} (exit={cmd_ev.returncode})"
+                        if getattr(cmd_ev, "stdout", ""):
+                            part += f"\nstdout: {cmd_ev.stdout[:500]}"
+                        if getattr(cmd_ev, "stderr", ""):
+                            part += f"\nstderr: {cmd_ev.stderr[:500]}"
+                        failed_parts.append(part)
+                if failed_parts:
+                    self._last_dod_failures[milestone.milestone_id] = "\n".join(failed_parts)
         return asdict(result) if is_dataclass(result) else result.model_dump(mode="json")
 
     async def start(self, run_id: str, goal: str, kanban_id: str | None = None) -> dict:

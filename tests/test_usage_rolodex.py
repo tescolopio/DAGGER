@@ -1005,8 +1005,10 @@ def test_agy_cli_runner_model_and_effort_normalization():
         )
         args = runner.arguments(container, "check", None)
         assert "--effort" not in args
-        assert args == [
-            "agy", "-p", "check", "--model", expected_model, "--disable-slash-commands", "--dangerously-skip-permissions"
+        assert args[0:2] == ["agy", "-p"], f"Failed for {raw_model}: {args}"
+        assert args[2].startswith("check") and "[HEADLESS DIRECTIVE]" in args[2]
+        assert args[3:] == [
+            "--model", expected_model, "--disable-slash-commands", "--dangerously-skip-permissions"
         ], f"Failed for {raw_model}: {args}"
 
     # Read-only container omits --mode plan, --dangerously-skip-permissions, and --effort.
@@ -1018,8 +1020,10 @@ def test_agy_cli_runner_model_and_effort_normalization():
         allowed_tools=["read", "search"],
     )
     ro_args = runner.arguments(ro_container, "audit", None)
-    assert ro_args == [
-        "agy", "-p", "audit", "--model", "gemini-4-neon-high", "--disable-slash-commands"
+    assert ro_args[0:2] == ["agy", "-p"]
+    assert ro_args[2].startswith("audit") and "[HEADLESS DIRECTIVE]" in ro_args[2]
+    assert ro_args[3:] == [
+        "--model", "gemini-4-neon-high", "--disable-slash-commands"
     ]
     assert "--mode" not in ro_args
     assert "--dangerously-skip-permissions" not in ro_args
