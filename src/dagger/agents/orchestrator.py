@@ -6,6 +6,7 @@ import asyncio
 import inspect
 import json
 import os
+import shutil
 from dataclasses import asdict, is_dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -60,6 +61,7 @@ class Orchestrator:
         self._last_executed_containers: dict[str, Any] = {}
         self._rate_limited_providers: set[str] = set()
         self._last_dod_failures: dict[str, str] = {}
+        self._last_root_artifact_snapshots: dict[str, dict[str, tuple[bool, int | None]]] = {}
         self.graph = build_graph(self._plan, self._work, self._audit, emit=self._emit,
                                  checkpointer=checkpointer, max_hops=self.max_hops)
 
@@ -797,6 +799,82 @@ class Orchestrator:
                     continue
         return snap
 
+    def _get_project_root(self) -> Path:
+        return Path(getattr(self, "project_root", None) or Path.cwd()).resolve()
+
+    @staticmethod
+    def _safe_resolve_under(base: Path, rel_path: str) -> Path | None:
+        if not isinstance(rel_path, str) or "\x00" in rel_path:
+            return None
+        cleaned = rel_path.strip()
+        if not cleaned:
+            return None
+        candidate = Path(cleaned)
+        if candidate.is_absolute() or ".." in candidate.parts or ".dagger" in candidate.parts:
+            return None
+        base_resolved = base.resolve()
+        raw_target = base_resolved / candidate
+        if raw_target.is_symlink():
+            return None
+        target = raw_target.resolve()
+        if target == base_resolved:
+            return None
+        try:
+            target.relative_to(base_resolved)
+        except ValueError:
+            return None
+        return target
+
+    def _snapshot_expected_artifacts_in_root(
+        self, expected_artifacts: Iterable[str]
+    ) -> dict[str, tuple[bool, int | None]]:
+        project_root = self._get_project_root()
+        if project_root == self.worktree:
+            return {}
+        snap: dict[str, tuple[bool, int | None]] = {}
+        for rel in expected_artifacts:
+            target = self._safe_resolve_under(project_root, rel)
+            if target is None:
+                continue
+            if target.exists():
+                try:
+                    snap[rel] = (True, target.stat().st_mtime_ns)
+                except OSError:
+                    snap[rel] = (False, None)
+            else:
+                snap[rel] = (False, None)
+        return snap
+
+    def _recover_worktree_artifact_drift(
+        self,
+        expected_artifacts: Iterable[str],
+        pre_turn_snapshot: dict[str, tuple[bool, int | None]] | None = None,
+    ) -> list[str]:
+        if pre_turn_snapshot is None:
+            return []
+        project_root = self._get_project_root()
+        if project_root == self.worktree:
+            return []
+        recovered: list[str] = []
+        for rel in expected_artifacts:
+            wt_target = self._safe_resolve_under(self.worktree, rel)
+            root_target = self._safe_resolve_under(project_root, rel)
+            if wt_target is None or root_target is None or root_target == wt_target:
+                continue
+            if wt_target.exists() or not root_target.exists() or not root_target.is_file():
+                continue
+            existed_before, mtime_before = pre_turn_snapshot.get(rel, (False, None))
+            try:
+                current_mtime = root_target.stat().st_mtime_ns
+            except OSError:
+                continue
+            if existed_before and current_mtime == mtime_before:
+                continue
+            wt_target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(root_target), str(wt_target))
+            recovered.append(rel)
+        return recovered
+
     def _publish_result(self, name: str, message: dict) -> None:
         self.tmp.write(name, message)
         os.replace(self.tmp._path(name), self.outbox._path(name))
@@ -815,6 +893,12 @@ class Orchestrator:
         provider_models = await self._load_provider_models_by_provider()
         active_providers = {c.provider for c in available if c.active} | {container.provider}
         require_read_only = self._is_read_only_container(container)
+        dod = getattr(envelope, "dod", None)
+        expected_artifacts = [
+            p for p in (getattr(dod, "expected_artifacts", None) or [])
+            if isinstance(p, str) and p.strip()
+        ]
+        effective_require_write = require_write_capable or (not require_read_only and bool(expected_artifacts))
         candidates = [container]
         seen_ids = {container.container_id} | set(exclude_container_ids or ())
         seen_providers: set[str] = {container.provider}
@@ -827,7 +911,7 @@ class Orchestrator:
                     and c.container_id not in seen_ids
                     and c.provider not in rate_limited
                     and c.provider not in seen_providers
-                    and (not require_write_capable or not self._is_read_only_container(c))
+                    and (not effective_require_write or not self._is_read_only_container(c))
                     and (not require_read_only or self._is_read_only_container(c))
                     and self._is_container_model_eligible(c, capabilities, provider_models)
                 ):
@@ -842,7 +926,7 @@ class Orchestrator:
                 and c.container_id not in seen_ids
                 and c.provider not in rate_limited
                 and c.provider not in seen_providers
-                and (not require_write_capable or not self._is_read_only_container(c))
+                and (not effective_require_write or not self._is_read_only_container(c))
                 and (not require_read_only or self._is_read_only_container(c))
                 and self._is_container_model_eligible(c, capabilities, provider_models)
             ):
@@ -850,6 +934,7 @@ class Orchestrator:
                 seen_ids.add(c.container_id)
                 seen_providers.add(c.provider)
         last_error = None
+        missing_artifact_note: str | None = None
         for index, candidate in enumerate(candidates):
             if index:
                 await self._emit(envelope.run_id, envelope.kanban_id, "FALLBACK",
@@ -866,7 +951,12 @@ class Orchestrator:
                                   "fallback": True})
                 await self._update_milestone(envelope.kanban_id, envelope.parent_task_id,
                                              assigned_container_id=candidate.container_id)
-            candidate_envelope = envelope.model_copy(update={"container_id": candidate.container_id})
+            candidate_prompt = envelope.prompt
+            if missing_artifact_note:
+                candidate_prompt = f"{candidate_prompt}\n\n{missing_artifact_note}"
+            candidate_envelope = envelope.model_copy(
+                update={"container_id": candidate.container_id, "prompt": candidate_prompt}
+            )
             try:
                 semaphore = self._container_limits.setdefault(candidate.container_id, asyncio.Semaphore(candidate.max_concurrency))
                 usage_context = {
@@ -903,6 +993,14 @@ class Orchestrator:
                         and bool(getattr(candidate_envelope, "allowed_write_paths", None))
                     )
                     before_snap = self._snapshot_worktree() if check_boundary else None
+                    is_write_candidate = not self._is_read_only_container(candidate)
+                    pre_root_snap = (
+                        self._snapshot_expected_artifacts_in_root(expected_artifacts)
+                        if is_write_candidate and expected_artifacts
+                        else {}
+                    )
+                    if is_write_candidate and expected_artifacts and hasattr(self, "_last_root_artifact_snapshots"):
+                        self._last_root_artifact_snapshots[envelope.parent_task_id] = pre_root_snap
                     from ..providers.base import card_log_hook
 
                     await self._emit_card_log(
@@ -960,6 +1058,22 @@ class Orchestrator:
                         if violations:
                             from ..providers.base import ProviderError
                             raise ProviderError(f"agy_swarm_squad write boundary violation: {violations}")
+                    if is_write_candidate and expected_artifacts:
+                        self._recover_worktree_artifact_drift(expected_artifacts, pre_root_snap)
+                        missing_artifacts = [
+                            p for p in expected_artifacts
+                            if not self._resolve_worktree_target(p).exists()
+                        ]
+                        if missing_artifacts:
+                            from ..providers.base import ProviderError
+                            missing_artifact_note = (
+                                f"Previous provider {candidate.provider} ({candidate.container_id}) "
+                                f"failed to create expected_artifacts: {missing_artifacts}. "
+                                f"You MUST create these files directly in {self.worktree}."
+                            )
+                            raise ProviderError(
+                                f"{candidate.provider} ({candidate.container_id}) missing expected_artifacts: {missing_artifacts}"
+                            )
                     if hasattr(self, "_last_executed_containers"):
                         self._last_executed_containers[envelope.task_id] = candidate
                     return result
@@ -995,6 +1109,10 @@ class Orchestrator:
 
     async def _audit(self, task: dict, hop_count: int) -> dict:
         milestone = MilestoneTask.model_validate({key: value for key, value in task.items() if not key.startswith("_")})
+        self._recover_worktree_artifact_drift(
+            milestone.dod.expected_artifacts,
+            getattr(self, "_last_root_artifact_snapshots", {}).get(milestone.milestone_id),
+        )
         result = await self.project_manager.audit_milestone(
             milestone, self.worktree, hop_count + 1, self.max_hops, run_id=task.get("_run_id")
         )

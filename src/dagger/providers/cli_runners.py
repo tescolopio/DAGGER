@@ -583,26 +583,27 @@ class AgyCliRunner(_CliRunner):
         return cls.normalize_model(model, effort=effort), None
 
     def arguments(self, container, prompt, output, mcp_tools=None):
-        is_swarm = container.container_id == "agy_swarm_squad" or container.role == "swarm_squad"
-        effective_prompt = prompt
-        if is_swarm:
-            effective_prompt = (
-                "/swarm Execute non-interactively and strictly stay within allowed_write_paths.\n"
-                + prompt
+        read_only = mcp.is_read_only_tools(container.allowed_tools)
+        if not read_only:
+            headless_directive = (
+                "[HEADLESS DIRECTIVE] Execute as a single agent directly in this turn. "
+                "Do NOT use /swarm, do NOT spawn sub-agents or background workers, and do NOT return early "
+                "with 'Waiting for the swarm to complete' or 'Waiting for verification to complete'. "
+                "Directly read and write all target files in the current turn using relative paths (./...) inside cwd."
             )
+            effective_prompt = f"{headless_directive}\n\n{prompt}\n\n{headless_directive}"
         else:
-            effective_prompt = (
-                f"{prompt}\n\n"
-                "[HEADLESS DIRECTIVE] Complete the task and write all files directly in this turn. "
-                "Do NOT spawn background /swarm sub-workers or return early with 'Waiting for the swarm to complete'."
+            ro_directive = (
+                "[HEADLESS DIRECTIVE] Complete the read-only task directly in this turn. "
+                "Do NOT use /swarm, do NOT spawn sub-agents or background workers, and do NOT return early "
+                "with 'Waiting for the swarm to complete' or 'Waiting for verification to complete'."
             )
+            effective_prompt = f"{prompt}\n\n{ro_directive}"
         model_id = self.normalize_model(container.model)
-        args = ["agy", "-p", effective_prompt, "--model", model_id]
-        if not is_swarm:
-            args += ["--disable-slash-commands"]
+        args = ["agy", "-p", effective_prompt, "--model", model_id, "--disable-slash-commands"]
         # agy has no per-run MCP or per-tool flags: Code Scalpel comes from the user-level
         # `agy mcp add codescalpel ...` registration.
-        if not mcp.is_read_only_tools(container.allowed_tools):
+        if not read_only:
             args += ["--dangerously-skip-permissions"]
         return args
 

@@ -873,6 +873,17 @@ class AgentGenerator:
             ]
             for c in matching_containers:
                 if (
+                    pid == "agy"
+                    and (c.container_id == "agy_swarm_squad" or c.role == "swarm_squad" or "write" in {t.lower() for t in c.allowed_tools})
+                    and (not c.system_prompt or "/swarm" in c.system_prompt.lower())
+                ):
+                    c.system_prompt = (
+                        "Execute as a single agent directly in the current turn. "
+                        "Do NOT use /swarm or delegate to sub-agents. "
+                        "Read and write all target files directly using relative paths (./...) inside cwd."
+                    )
+                    c.version += 1
+                if (
                     cli_authed
                     and result.discovery_status == "ok"
                     and avail_llms
@@ -1047,6 +1058,11 @@ class AgentGenerator:
                     allowed_tools=["read", "search", "write", "edit"],
                     strengths=["swarm", "fullstack", "architecture", "coding", "testing"],
                     fallback_providers=["architect_claude", "tdd_engineer_codex"],
+                    system_prompt=(
+                        "Execute as a single agent directly in the current turn. "
+                        "Do NOT use /swarm or delegate to sub-agents. "
+                        "Read and write all target files directly using relative paths (./...) inside cwd."
+                    ),
                 ),
             ):
                 if agy_seed.container_id not in seed_ids:

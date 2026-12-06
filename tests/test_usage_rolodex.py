@@ -1006,7 +1006,7 @@ def test_agy_cli_runner_model_and_effort_normalization():
         args = runner.arguments(container, "check", None)
         assert "--effort" not in args
         assert args[0:2] == ["agy", "-p"], f"Failed for {raw_model}: {args}"
-        assert args[2].startswith("check") and "[HEADLESS DIRECTIVE]" in args[2]
+        assert args[2].startswith("[HEADLESS DIRECTIVE]") and "check" in args[2] and args[2].endswith("inside cwd.")
         assert args[3:] == [
             "--model", expected_model, "--disable-slash-commands", "--dangerously-skip-permissions"
         ], f"Failed for {raw_model}: {args}"
@@ -1028,7 +1028,7 @@ def test_agy_cli_runner_model_and_effort_normalization():
     assert "--mode" not in ro_args
     assert "--dangerously-skip-permissions" not in ro_args
 
-    # Swarm container keeps slash commands enabled for `/swarm` and omits --effort.
+    # Swarm container also runs headless single-agent with slash commands disabled and omits --effort.
     swarm_container = AgentContainer(
         container_id="agy_swarm_squad",
         name="Agy Swarm Squad",
@@ -1039,10 +1039,10 @@ def test_agy_cli_runner_model_and_effort_normalization():
     )
     swarm_args = runner.arguments(swarm_container, "build", None)
     assert "--effort" not in swarm_args
-    assert "--disable-slash-commands" not in swarm_args
+    assert "--disable-slash-commands" in swarm_args
     assert swarm_args[0:2] == ["agy", "-p"]
-    assert swarm_args[2].startswith("/swarm ")
-    assert swarm_args[3:] == ["--model", "gemini-4-neon-high", "--dangerously-skip-permissions"]
+    assert swarm_args[2].startswith("[HEADLESS DIRECTIVE]") and "build" in swarm_args[2] and swarm_args[2].endswith("inside cwd.")
+    assert swarm_args[3:] == ["--model", "gemini-4-neon-high", "--disable-slash-commands", "--dangerously-skip-permissions"]
 
 
 async def test_generator_seeds_valid_agy_model_effort_strings(tmp_path):
@@ -1732,3 +1732,54 @@ async def test_orchestrator_failover_on_jetski_no_output_produced(tmp_path):
         assert result == "created out.md"
         assert calls == ["agy_primary", "coder_fb"]
         assert (tmp_path / "out.md").exists()
+
+
+@pytest.mark.asyncio
+async def test_agy_cli_runner_headless_directive_and_generator_seed(tmp_path: Path):
+    from dagger.providers.cli_runners import AgyCliRunner
+    from dagger.providers.discovery import DiscoveryResult
+
+    runner = AgyCliRunner()
+    agy_write = AgentContainer(
+        container_id="agy_swarm_squad",
+        name="Agy Swarm Squad",
+        provider="agy",
+        model="gemini-4-neon-high",
+        role="swarm_squad",
+        cost_tier="flat_subscription",
+        allowed_tools=["read", "write", "search"],
+        system_prompt="/swarm Delegate to sub-agents",
+        active=True,
+    )
+    args = runner.arguments(agy_write, "Implement feature X", None)
+    prompt_idx = args.index("-p") + 1
+    effective_prompt = args[prompt_idx]
+    assert effective_prompt.startswith("[HEADLESS DIRECTIVE]")
+    assert effective_prompt.endswith("inside cwd.")
+    assert "Do NOT use /swarm" in effective_prompt
+    assert "./..." in effective_prompt
+    assert "--disable-slash-commands" in args
+
+    db = DatabaseManager(tmp_path / "dagger.sqlite3")
+    await db.initialize()
+    try:
+        await db.upsert_container(agy_write)
+        gen = AgentGenerator(db, export_dir=tmp_path / "containers", job_store_path=tmp_path / "sched.sqlite3")
+        res = DiscoveryResult(
+            provider_id="agy",
+            status="authenticated",
+            discovery_status="ok",
+            models=[],
+        )
+        updated = await gen._sync_provider_discovery(
+            res,
+            containers_by_id={agy_write.container_id: agy_write.model_copy(deep=True)},
+            previous_capabilities={},
+            vault_creds={},
+            export_updated=False,
+        )
+        assert len(updated) == 1
+        assert "Do NOT use /swarm" in updated[0].system_prompt
+        assert "single agent" in updated[0].system_prompt
+    finally:
+        await db.close()

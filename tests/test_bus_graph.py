@@ -1,4 +1,5 @@
 import asyncio
+from pathlib import Path
 
 import pytest
 from langgraph.checkpoint.memory import InMemorySaver
@@ -313,8 +314,9 @@ def test_agy_cli_runner_arguments_and_parse():
     container = AgentContainer(name="fast_auditor_agy", role="fast_auditor", provider="agy", model="gemini-4-hydrogen")
     args = runner.arguments(container, "audit this", None)
     assert args[0:2] == ["agy", "-p"]
-    assert args[2].startswith("audit this")
-    assert "[HEADLESS DIRECTIVE]" in args[2]
+    assert args[2].startswith("[HEADLESS DIRECTIVE]")
+    assert "audit this" in args[2]
+    assert args[2].endswith("inside cwd.")
     assert args[3:] == ["--model", "gemini-4-hydrogen-low", "--disable-slash-commands", "--dangerously-skip-permissions"]
     assert "--effort" not in args
     assert runner.parse("  ok  ", None) == "ok"
@@ -957,3 +959,180 @@ async def test_orchestrator_dod_failure_context_feeds_into_retry_prompt(tmp_path
     assert len(captured_prompts) == 1
     assert "pytest -q" in captured_prompts[0]
     assert "AssertionError" in captured_prompts[0]
+
+
+@pytest.mark.asyncio
+async def test_run_provider_rotates_when_expected_artifacts_missing(tmp_path: Path):
+    from dagger.agents.orchestrator import Orchestrator
+    from dagger.schema import AgentContainer, DefinitionOfDone, TaskEnvelope
+
+    agy_c = AgentContainer(
+        container_id="agy_swarm_squad",
+        name="Agy",
+        provider="agy",
+        model="gemini-4-neon-high",
+        role="swarm_squad",
+        cost_tier="flat_subscription",
+        allowed_tools=["read", "write", "search"],
+        active=True,
+    )
+    claude_c = AgentContainer(
+        container_id="claude_coder",
+        name="Claude",
+        provider="claude",
+        model="claude-sonnet-4-5",
+        role="worker",
+        cost_tier="flat_subscription",
+        allowed_tools=["read", "write", "search"],
+        active=True,
+    )
+
+    class _FakeDB:
+        async def list_containers(self):
+            return [agy_c, claude_c]
+
+        async def list_capabilities(self):
+            return []
+
+        async def list_events(self, **_kwargs):
+            return []
+
+        async def get_task(self, _kanban_id):
+            return None
+
+        async def upsert_task(self, _task):
+            return None
+
+        async def upsert_event(self, _event):
+            return None
+
+    seen_prompts: list[tuple[str, str]] = []
+
+    class _FakeRunner:
+        def __init__(self, provider: str):
+            self.provider = provider
+
+        async def run(self, container, envelope, usage_context=None):
+            seen_prompts.append((container.provider, envelope.prompt))
+            if self.provider == "agy":
+                return "Waiting for verification to complete"
+            (tmp_path / "deliverable.py").write_text("x = 1\n", encoding="utf-8")
+            return "created deliverable.py"
+
+    class _FakeRegistry:
+        def get(self, provider: str):
+            return _FakeRunner(provider)
+
+    class _FakePM:
+        provider = "claude"
+
+    orch = Orchestrator(
+        db=_FakeDB(),
+        registry=_FakeRegistry(),
+        project_manager=_FakePM(),
+        bus=EventBus(),
+        worktree_path=tmp_path,
+        bus_path=tmp_path / ".dagger/bus",
+    )
+    envelope = TaskEnvelope(
+        task_id="t-rotate",
+        run_id="r-rotate",
+        kanban_id="k-rotate",
+        container_id=agy_c.container_id,
+        parent_task_id="m-rotate",
+        prompt="Create deliverable.py",
+        dod=DefinitionOfDone(acceptance_criteria=[], expected_artifacts=["deliverable.py"]),
+        worktree_path=str(tmp_path),
+    )
+    result = await orch._run_provider(agy_c, envelope, require_write_capable=True)
+    assert result == "created deliverable.py"
+    assert [p for p, _ in seen_prompts] == ["agy", "claude"]
+    assert "deliverable.py" in seen_prompts[1][1]
+    assert (tmp_path / "deliverable.py").exists()
+
+
+@pytest.mark.asyncio
+async def test_worktree_artifact_drift_recovery_and_untouched_preservation(tmp_path: Path):
+    import os
+    from dagger.agents.orchestrator import Orchestrator
+    from dagger.agents.project_manager import MilestoneAudit
+    from dagger.schema import DefinitionOfDone, MilestoneTask
+
+    project_root = tmp_path / "project_root"
+    worktree = tmp_path / "worktree"
+    project_root.mkdir()
+    worktree.mkdir()
+
+    pre_existing = project_root / "existing.txt"
+    pre_existing.write_text("untouched\n", encoding="utf-8")
+    os.utime(pre_existing, (1_000_000_000, 1_000_000_000))
+
+    class _FakeDB:
+        async def list_containers(self):
+            return []
+
+        async def list_capabilities(self):
+            return []
+
+        async def list_events(self, **_kwargs):
+            return []
+
+        async def get_task(self, _kanban_id):
+            return None
+
+        async def upsert_task(self, _task):
+            return None
+
+        async def upsert_event(self, _event):
+            return None
+
+    class _FakePM:
+        provider = "claude"
+
+        async def audit_milestone(self, milestone, wt, hop, max_hops, run_id=None):
+            assert (Path(wt) / "sub/new_file.py").exists()
+            assert not (Path(wt) / "existing.txt").exists()
+            return MilestoneAudit(
+                status="DOD_PASSED",
+                remediation_brief="",
+                human_review_required=False,
+                criteria_results=(),
+                artifact_results=(),
+                command_results=(),
+            )
+
+    orch = Orchestrator(
+        db=_FakeDB(),
+        registry=None,
+        project_manager=_FakePM(),
+        bus=EventBus(),
+        worktree_path=worktree,
+        bus_path=tmp_path / ".dagger/bus",
+    )
+    orch.project_root = project_root
+
+    expected = ["sub/new_file.py", "existing.txt"]
+    snap = orch._snapshot_expected_artifacts_in_root(expected)
+    orch._last_root_artifact_snapshots["m-drift"] = snap
+
+    drifted = project_root / "sub" / "new_file.py"
+    drifted.parent.mkdir(parents=True, exist_ok=True)
+    drifted.write_text("print('hi')\n", encoding="utf-8")
+
+    milestone = MilestoneTask(
+        milestone_id="m-drift",
+        title="Drift test",
+        description="Drift test",
+        dod=DefinitionOfDone(acceptance_criteria=[], expected_artifacts=expected),
+    )
+    audit_res = await orch._audit(
+        {**milestone.model_dump(mode="json"), "_kanban_id": "k1", "_run_id": "r1"},
+        hop_count=0,
+    )
+    assert audit_res["status"] == "DOD_PASSED"
+    assert (worktree / "sub/new_file.py").exists()
+    assert not drifted.exists()
+    assert pre_existing.exists()
+    assert not (worktree / "existing.txt").exists()
+    assert orch._recover_worktree_artifact_drift(["../escape.txt", "existing.txt"], None) == []
+    assert pre_existing.exists()
