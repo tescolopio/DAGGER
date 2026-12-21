@@ -61,6 +61,16 @@ def test_data_dir_override_and_dagger_repo_legacy(tmp_path: Path, monkeypatch):
     assert paths.bundled_skill_roots(root) == []
 
 
+def test_bundled_skill_roots_recognizes_install_root_alias(tmp_path: Path, monkeypatch):
+    install = tmp_path / "dagger"
+    install.mkdir()
+    alias = tmp_path / "dagger-alias"
+    alias.symlink_to(install, target_is_directory=True)
+    monkeypatch.setattr(paths, "install_root", lambda: install)
+
+    assert paths.bundled_skill_roots(alias) == []
+
+
 def test_server_works_on_external_project_and_serves_ui(tmp_path: Path, monkeypatch, isolated_dagger_home: Path):
     project = _git_repo(tmp_path / "target")
     monkeypatch.setenv(paths.ENV_PROJECT, str(project))

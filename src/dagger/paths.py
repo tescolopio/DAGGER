@@ -101,7 +101,12 @@ def writable_containers_dir(project: Path) -> Path:
 
 def bundled_skill_roots(project: Path) -> list[Path]:
     """DAGGER's own skills (SkillForge + dagger-*) when it works on another project."""
-    return [] if project == install_root() else [install_root()]
+    dagger_root = install_root()
+    try:
+        is_dagger_project = project.samefile(dagger_root)
+    except OSError:
+        is_dagger_project = False
+    return [] if is_dagger_project else [dagger_root]
 
 
 def frontend_dist_dir() -> Path:
