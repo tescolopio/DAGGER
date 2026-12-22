@@ -6,7 +6,19 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-ProviderType = Literal["claude", "codex", "gemini", "copilot", "agy", "api"]
+ProviderType = Literal[
+    "claude",
+    "codex",
+    "gemini",
+    "copilot",
+    "agy",
+    "api",
+    "ollama",
+    "lmstudio",
+    "local",
+    "openrouter",
+    "groq",
+]
 Provider = ProviderType
 CostTier = Literal["flat_subscription", "local_free", "metered_api"]
 DiscoverySource = Literal["live", "curated", "fallback", "static"]
@@ -69,6 +81,13 @@ class AvailableModel(StrictModel):
     provider_id: str = Field(min_length=1)
     model_id: str = Field(min_length=1)
     display_name: str | None = None
+    model_developer: str | None = None
+    model_developer_confidence: Literal["verified", "estimated", "unknown"] = "unknown"
+    model_developer_source: str | None = None
+    model_version: str | None = None
+    model_version_confidence: Literal["verified", "estimated", "unknown"] = "unknown"
+    execution_config: str | None = None
+    execution_config_confidence: Literal["verified", "estimated", "unknown"] = "unknown"
     available: bool = True
     is_llm: bool = True
     context_window: int = Field(default=0, ge=0)
@@ -212,6 +231,9 @@ class IntakeMessage(StrictModel):
     content: str = ""
     provider_id: str | None = None
     model: str | None = None
+    selection_mode: Literal["AUTOMATIC", "PROVIDER_PREFERENCE", "MANUAL"] | None = None
+    allow_fallback: bool = False
+    assignment_provenance: dict[str, Any] = Field(default_factory=dict)
     attachments: list[IntakeAttachment] = Field(default_factory=list)
     proposed_tasks: list[ProposedTask] = Field(default_factory=list)
     open_questions: list[str] = Field(default_factory=list)
@@ -231,6 +253,8 @@ class IntakeThread(StrictModel):
     title: str = Field(default="Workspace Intake", min_length=1)
     provider_id: str | None = None
     model: str | None = None
+    selection_mode: Literal["AUTOMATIC", "PROVIDER_PREFERENCE", "MANUAL"] | None = None
+    allow_fallback: bool = False
     grill_mode: bool = True
     created_at: datetime = Field(default_factory=_now)
     updated_at: datetime = Field(default_factory=_now)
@@ -252,6 +276,20 @@ class KanbanTask(StrictModel):
     backlog_review: BacklogReview | None = None
     auto_promote: bool = True
     intake_thread_id: str | None = None
+    project_id: str | None = None
+    work_item_id: str | None = None
+    work_item_type: str = "task"
+    ref_code: str | None = None
+    parent_id: str | None = None
+    epic_ref: str | None = None
+    sprint_id: str | None = None
+    sprint_name: str | None = None
+    requirement_refs: list[str] = Field(default_factory=list)
+    dependency_refs: list[str] = Field(default_factory=list)
+    blocking_reason: str | None = None
+    pending_decision_count: int = 0
+    lifecycle_column: str | None = None
+    development_authorized: bool = True
     created_at: datetime = Field(default_factory=_now)
     updated_at: datetime = Field(default_factory=_now)
 
@@ -265,6 +303,7 @@ class TaskEnvelope(StrictModel):
     task_id: str = Field(min_length=1)
     run_id: str = Field(min_length=1)
     kanban_id: str = Field(min_length=1)
+    project_id: str | None = None
     parent_task_id: str | None = None
     container_id: str = Field(min_length=1)
     prompt: str = Field(min_length=1)
@@ -272,6 +311,8 @@ class TaskEnvelope(StrictModel):
     worktree_path: str | None = None
     allowed_write_paths: list[str] = Field(default_factory=list)
     allowed_mcp_tools: list[str] = Field(default_factory=list)
+    structured_output_schema: dict[str, Any] | None = None
+    structured_output_mode: Literal["auto", "json_object"] = "auto"
     hop_count: int = Field(default=0, ge=0)
     max_hops: int = Field(default=3, ge=0)
 
@@ -322,6 +363,8 @@ class ProviderCredentialStatus(StrictModel):
     kind: Literal["subscription_cli", "api_key", "local"]
     status: ProviderStatusValue
     detail: str = ""
+    executable_path: str | None = None
+    cli_version: str | None = None
     supports_login: bool = False
     supports_api_key: bool = False
     supports_base_url: bool = False

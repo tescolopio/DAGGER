@@ -47,6 +47,31 @@ def _git_toplevel(start: Path) -> Path | None:
     return Path(top).resolve() if result.returncode == 0 and top else None
 
 
+def _nested_git_repositories(base: Path, *, limit: int = 2) -> list[Path]:
+    ignored = {
+        ".git",
+        ".dagger",
+        ".venv",
+        "venv",
+        "node_modules",
+        "__pycache__",
+        ".pytest_cache",
+        "dist",
+        "build",
+    }
+    repositories: list[Path] = []
+    for current, directories, _files in os.walk(base):
+        path = Path(current)
+        if path != base and (path / ".git").exists():
+            repositories.append(path.resolve())
+            directories.clear()
+            if len(repositories) >= limit:
+                break
+            continue
+        directories[:] = [name for name in directories if name not in ignored]
+    return repositories
+
+
 def resolve_project(start: str | Path | None = None) -> Path:
     """The project to work on: DAGGER_PROJECT, else the git root of `start`/cwd, else `start`/cwd."""
     override = os.environ.get(ENV_PROJECT, "").strip()
@@ -55,7 +80,17 @@ def resolve_project(start: str | Path | None = None) -> Path:
         raise ValueError(f"project directory does not exist: {base}")
     if start is None and override:
         return base
-    return _git_toplevel(base) or base
+    git_root = _git_toplevel(base)
+    if git_root is not None:
+        return git_root
+    repositories = _nested_git_repositories(base)
+    if len(repositories) > 1:
+        choices = ", ".join(str(repository) for repository in repositories)
+        raise ValueError(
+            f"{base} contains multiple Git repositories ({choices}); "
+            "select one explicitly with --project"
+        )
+    return base
 
 
 def _project_slug(project: Path) -> str:

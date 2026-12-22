@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import shutil
+import socket
 import stat
+import subprocess
 from pathlib import Path
 
 import httpx
@@ -12,6 +16,9 @@ import pytest
 import respx
 
 from dagger.providers.cli_runners import AgyCliRunner, CopilotCliRunner
+from dagger.agents.generator import AgentGenerator
+from dagger.providers.base import ProviderError
+from dagger.providers.cli_runners import GeminiCliRunner
 from dagger.providers.discovery import (
     CLI_PROBE_STRIPPED_ENV,
     SERVICE_PROVIDER_METADATA,
@@ -23,6 +30,7 @@ from dagger.providers.discovery import (
     parse_gemini_models_json,
     parse_gemini_models_text,
 )
+from dagger.providers.executables import resolve_cli_executable
 from dagger.schema import AgentContainer, DefinitionOfDone, TaskEnvelope
 from dagger.vault import (
     get_base_url,
@@ -36,6 +44,141 @@ from dagger.vault import (
 def test_service_provider_metadata_lists_all_nine_providers():
     ids = [item["provider_id"] for item in SERVICE_PROVIDER_METADATA]
     assert ids == ["claude", "codex", "gemini", "copilot", "agy", "groq", "api", "tavily", "local"]
+
+
+def test_automated_provider_isolation_blocks_external_process_and_network(
+    tmp_path: Path, isolate_provider_access
+):
+    executable = shutil.which("true")
+    assert executable is not None
+    desktop = tmp_path / "gemini"
+    desktop.symlink_to(executable)
+    with pytest.raises(OSError, match="provider executable blocked"):
+        subprocess.run([str(desktop)], check=True)
+    with socket.socket() as sock, pytest.raises(OSError, match="Non-loopback network access blocked"):
+        sock.connect(("192.0.2.1", 443))
+    assert len(isolate_provider_access) == 2
+    isolate_provider_access.clear()
+
+
+@pytest.mark.asyncio
+async def test_gemini_desktop_name_is_not_probed_and_verified_cli_is_discovered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    desktop = tmp_path / "desktop" / "gemini"
+    desktop.parent.mkdir()
+    desktop.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    desktop.chmod(0o755)
+    monkeypatch.setenv("PATH", str(desktop.parent))
+    monkeypatch.setenv("NVM_DIR", str(tmp_path / "empty-nvm"))
+    monkeypatch.delenv("NVM_BIN", raising=False)
+    monkeypatch.delenv("DAGGER_GEMINI_EXECUTABLE", raising=False)
+    calls = []
+
+    async def probe(*args, **kwargs):
+        calls.append(args)
+        return True, 0, "1.2.3", ""
+
+    monkeypatch.setattr("dagger.providers.discovery._run_cli_probe", probe)
+    result = await discover_provider_models("gemini")
+    assert result.status == "missing_binary"
+    assert calls == []
+    generator = AgentGenerator(None)
+    monkeypatch.setattr(generator, "_command", probe)
+    container = AgentContainer(name="Gemini", role="reviewer", provider="gemini")
+    assert not (await generator._probe_cli(container)).healthy
+    with pytest.raises(ProviderError, match="Compatible Gemini CLI"):
+        await GeminiCliRunner().run(
+            container,
+            TaskEnvelope(
+                task_id="t", run_id="r", kanban_id="k", container_id="c",
+                prompt="test", dod=DefinitionOfDone(acceptance_criteria=[]),
+            ),
+        )
+    assert calls == []
+
+    package = tmp_path / "nvm" / "versions" / "node" / "v22.1.0" / "lib" / "node_modules" / "@google" / "gemini-cli"
+    package.mkdir(parents=True)
+    (package / "package.json").write_text(
+        json.dumps({"name": "@google/gemini-cli", "bin": {"gemini": "dist/index.js"}}), encoding="utf-8"
+    )
+    cli = package / "dist" / "index.js"
+    cli.parent.mkdir()
+    cli.write_text("#!/usr/bin/env node\n", encoding="utf-8")
+    cli.chmod(0o755)
+    bin_dir = tmp_path / "nvm" / "versions" / "node" / "v22.1.0" / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "gemini").symlink_to(cli)
+    monkeypatch.setenv("NVM_DIR", str(tmp_path / "nvm"))
+    assert resolve_cli_executable("gemini") == str(bin_dir / "gemini")
+    monkeypatch.setenv("NVM_DIR", str(tmp_path / "empty-nvm"))
+    monkeypatch.setenv("PATH", f"{desktop.parent}{os.pathsep}{bin_dir}")
+    assert resolve_cli_executable("gemini") == str(bin_dir / "gemini")
+    monkeypatch.setenv("DAGGER_GEMINI_EXECUTABLE", str(desktop))
+    assert resolve_cli_executable("gemini") is None
+    monkeypatch.setenv("DAGGER_GEMINI_EXECUTABLE", str(bin_dir / "gemini"))
+    assert resolve_cli_executable("gemini") == str(bin_dir / "gemini")
+
+
+@pytest.mark.asyncio
+async def test_nvm_cli_discovery_and_probe_work_without_interactive_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    bin_dir = tmp_path / "nvm" / "versions" / "node" / "v22.1.0" / "bin"
+    bin_dir.mkdir(parents=True)
+    node = bin_dir / "node"
+    node.write_text('#!/bin/sh\nexec /bin/sh "$@"\n', encoding="utf-8")
+    node.chmod(0o755)
+    codex = bin_dir / "codex"
+    codex.write_text("#!/usr/bin/env node\necho synthetic-version\n", encoding="utf-8")
+    codex.chmod(0o755)
+    copilot = bin_dir / "copilot"
+    copilot.write_text("#!/usr/bin/env node\necho synthetic-result\n", encoding="utf-8")
+    copilot.chmod(0o755)
+    monkeypatch.setenv("NVM_DIR", str(tmp_path / "nvm"))
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    monkeypatch.delenv("NVM_BIN", raising=False)
+    monkeypatch.delenv("DAGGER_CODEX_EXECUTABLE", raising=False)
+
+    assert resolve_cli_executable("codex") == str(codex)
+    ok, _, output, _ = await _run_cli_probe(str(codex), "--version")
+    assert ok and output == "synthetic-version"
+    result = await CopilotCliRunner().run(
+        AgentContainer(name="copilot", role="patcher", provider="copilot", model="default"),
+        TaskEnvelope(
+            task_id="t1", run_id="r1", kanban_id="k1", container_id="c1",
+            prompt="synthetic", dod=DefinitionOfDone(acceptance_criteria=[]),
+        ),
+    )
+    assert result == "synthetic-result"
+
+
+def test_explicit_cli_path_is_validated_without_falling_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    binary = tmp_path / "custom-codex"
+    binary.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    binary.chmod(0o755)
+    monkeypatch.setenv("DAGGER_CODEX_EXECUTABLE", str(binary))
+    assert resolve_cli_executable("codex") == str(binary)
+    binary.chmod(0o644)
+    assert resolve_cli_executable("codex") is None
+
+
+def test_relative_nvm_paths_do_not_resolve_from_the_project_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    bin_dir = tmp_path / "nvm" / "versions" / "node" / "v22.1.0" / "bin"
+    bin_dir.mkdir(parents=True)
+    binary = bin_dir / "codex"
+    binary.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    binary.chmod(0o755)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    monkeypatch.setenv("NVM_DIR", "nvm")
+    monkeypatch.delenv("NVM_BIN", raising=False)
+    monkeypatch.delenv("DAGGER_CODEX_EXECUTABLE", raising=False)
+    assert resolve_cli_executable("codex") is None
 
 
 def test_vault_local_keyless_url_validation_and_clearing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -210,6 +353,7 @@ async def test_discover_gemini_no_api_key_leak_and_live_json_plus_text_fallback(
     assert has_gemini_subscription_auth() is False
 
     monkeypatch.setattr("dagger.providers.discovery.shutil.which", lambda cmd: f"/bin/{cmd}" if cmd == "gemini" else None)
+    monkeypatch.setattr("dagger.providers.discovery.resolve_cli_executable", lambda provider: "/bin/gemini")
 
     json_payload = json.dumps([
         {
@@ -241,6 +385,19 @@ async def test_discover_gemini_no_api_key_leak_and_live_json_plus_text_fallback(
     # Now create oauth_creds.json -> authenticated and models marked available=True!
     (fake_home / ".gemini" / "oauth_creds.json").write_text("{}", encoding="utf-8")
     assert has_gemini_subscription_auth() is True
+
+    monkeypatch.setenv("GOOGLE_GENAI_USE_VERTEXAI", "true")
+    assert has_gemini_subscription_auth() is False
+    monkeypatch.delenv("GOOGLE_GENAI_USE_VERTEXAI")
+    (fake_home / ".gemini" / "settings.json").write_text(
+        json.dumps({"selectedType": "vertex-ai"}), encoding="utf-8"
+    )
+    monkeypatch.setenv("GOOGLE_GENAI_USE_GCA", "true")
+    assert has_gemini_subscription_auth() is False
+    monkeypatch.delenv("GOOGLE_GENAI_USE_GCA")
+    (fake_home / ".gemini" / "settings.json").write_text(
+        json.dumps({"selectedType": "oauth-personal"}), encoding="utf-8"
+    )
 
     authed = await discover_provider_models("gemini")
     assert authed.status == "authenticated"
@@ -335,6 +492,8 @@ async def test_discover_claude_and_codex_curated_catalogs(monkeypatch: pytest.Mo
         return True, 0, '{"loggedIn": true}', ""
 
     monkeypatch.setattr("dagger.providers.discovery._run_cli_probe", probe_ok)
+    from unittest.mock import AsyncMock
+    monkeypatch.setattr("dagger.providers.discovery._claude_catalog", AsyncMock(return_value=None))
     claude = await discover_provider_models("claude")
     assert claude.status == "authenticated"
     assert [m.model_id for m in claude.models] == ["claude-sonnet-4-5", "claude-opus-4-5", "claude-haiku-4-5"]
@@ -522,3 +681,143 @@ def test_parsers_handle_noisy_output_gracefully():
 
     copilot_models = parse_copilot_help_config_models('  `model`: desc\n    - "gpt-4.1"\n    - "gpt-5.2"\n')
     assert [m.model_id for m in copilot_models] == ["gpt-4.1", "gpt-5.2"]
+
+
+@pytest.mark.parametrize("provider", ["codex", "claude"])
+async def test_live_subscription_catalog(monkeypatch, provider):
+    monkeypatch.setattr("dagger.providers.discovery.shutil.which", lambda cmd: cmd)
+    monkeypatch.setattr("dagger.providers.discovery._run_cli_probe", _run_cli_probe)
+    calls = []
+
+    class Process:
+        returncode = 0
+
+        async def communicate(self, data=None):
+            if len(calls) == 1:
+                return b"1.2.3", b""
+            if len(calls) == 2:
+                return b'{"loggedIn":true}', b""
+            if provider == "codex":
+                assert calls[-1] == ("codex", "debug", "models")
+                return (b'{"models":[{"slug":"hidden","visibility":"hide"},'
+                        b'{"slug":"gpt-6.3-astra","context_window":300000},'
+                        b'{"slug":"gpt-6.3-astra"},null]}', b"")
+            assert self.killed
+            return b"", b""
+
+        def kill(self):
+            self.killed = True
+
+    async def start(*args, **kwargs):
+        from unittest.mock import AsyncMock, Mock
+
+        calls.append(args)
+        assert not set(kwargs["env"]).intersection(CLI_PROBE_STRIPPED_ENV)
+        process = Process()
+        if provider == "claude" and len(calls) == 3:
+            assert "--strict-mcp-config" in args
+            process.returncode = None
+            process.stdin = Mock(drain=AsyncMock())
+            process.stdout = asyncio.StreamReader()
+            process.stdout.feed_data(
+                b'noise\n{"type":"control_response","response":{"request_id":"catalog","response":'
+                b'{"models":[{"value":"sonnet","displayName":"Sonnet"}]}}}\n'
+            )
+            process.stdout.feed_eof()
+        return process
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", start)
+    result = await discover_provider_models(provider)
+    assert [(m.model_id, m.discovery_source) for m in result.models] == [
+        ("sonnet" if provider == "claude" else "gpt-6.3-astra", "live")
+    ]
+    if provider == "codex":
+        assert result.models[0].context_window == 300000
+
+
+async def test_agy_live_slug_reaches_runner_without_legacy_remapping(monkeypatch):
+    monkeypatch.setattr(AgyCliRunner, "live_model_ids", frozenset())
+    monkeypatch.setattr("dagger.providers.discovery.shutil.which", lambda cmd: cmd)
+
+    async def probe(*args, timeout):
+        output = "gemini-next-pro  Gemini Next Pro" if args[-1] == "models" else "1.0"
+        return True, 0, output, ""
+
+    monkeypatch.setattr("dagger.providers.discovery._run_cli_probe", probe)
+    result = await discover_provider_models("agy")
+    container = AgentContainer(
+        name="review", role="auditor", provider="agy",
+        model=result.models[0].model_id, allowed_tools=["read", "search"],
+    )
+    args = AgyCliRunner().arguments(container, "review", None)
+    assert args[args.index("--model") + 1] == "gemini-next-pro"
+
+
+@pytest.mark.asyncio
+async def test_sync_provider_discovery_respects_paid_consumption_policy_for_groq(tmp_path, monkeypatch):
+    from dagger.agents.generator import AgentGenerator
+    from dagger.db import DatabaseManager
+    from dagger.dynamic.models import ProjectProviderPolicy
+    from dagger.providers.discovery import DiscoveryResult
+    from dagger.schema import AvailableModel
+
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_test_key")
+
+    db = DatabaseManager(tmp_path / "state.db")
+    await db.initialize()
+    try:
+        gen = AgentGenerator(
+            db,
+            export_dir=tmp_path / "containers",
+            job_store_path=tmp_path / "scheduler.sqlite3",
+        )
+        result = DiscoveryResult(
+            provider_id="groq",
+            status="configured",
+            detail="Groq key configured",
+            models=[
+                AvailableModel(
+                    provider_id="groq",
+                    model_id="llama-3.3-70b-versatile",
+                    display_name="Llama 3.3 70B",
+                    is_llm=True,
+                    available=True,
+                    discovery_source="live",
+                )
+            ],
+            discovery_status="ok",
+            base_url="https://api.groq.com/openai/v1",
+            checked_at="2026-12-19T00:00:00Z",
+        )
+
+        # Default policy: paid_consumption_authorized == False -> must stay inactive
+        await db.upsert_project_provider_policy(
+            ProjectProviderPolicy(project_id="default", paid_consumption_authorized=False)
+        )
+        containers_by_id: dict[str, AgentContainer] = {}
+        updated = await gen._sync_provider_discovery(
+            result,
+            containers_by_id=containers_by_id,
+            previous_capabilities={},
+            vault_creds={"GROQ_API_KEY": "gsk_test_key"},
+            export_updated=False,
+        )
+        assert "groq_fast_router" in containers_by_id
+        assert containers_by_id["groq_fast_router"].active is False
+        assert updated[0].active is False
+
+        # Authorized policy: paid_consumption_authorized == True -> allowed to activate
+        await db.upsert_project_provider_policy(
+            ProjectProviderPolicy(project_id="default", paid_consumption_authorized=True)
+        )
+        updated_auth = await gen._sync_provider_discovery(
+            result,
+            containers_by_id=containers_by_id,
+            previous_capabilities={},
+            vault_creds={"GROQ_API_KEY": "gsk_test_key"},
+            export_updated=False,
+        )
+        assert containers_by_id["groq_fast_router"].active is True
+        assert updated_auth[0].active is True
+    finally:
+        await db.close()

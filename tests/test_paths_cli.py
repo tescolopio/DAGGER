@@ -41,6 +41,28 @@ def test_resolve_project_rejects_missing_directory(tmp_path: Path):
         paths.resolve_project(tmp_path / "nope")
 
 
+def test_resolve_project_requires_a_repo_when_base_contains_multiple_repositories(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "workspace"
+    first = _git_repo(workspace / "inventory")
+    _git_repo(workspace / "reservations")
+
+    with pytest.raises(ValueError, match="contains multiple Git repositories"):
+        paths.resolve_project(workspace)
+    assert paths.resolve_project(first) == first
+
+
+def test_cli_explains_multi_repository_project_selection(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    _git_repo(workspace / "inventory")
+    _git_repo(workspace / "reservations")
+
+    result = CliRunner().invoke(cli.app, ["-C", str(workspace), "info"])
+    assert result.exit_code != 0
+    assert "select one explicitly with --project" in result.output
+
+
 def test_state_lives_under_dagger_home_per_project(tmp_path: Path, isolated_dagger_home: Path):
     a = _git_repo(tmp_path / "a" / "CSGuru")
     b = _git_repo(tmp_path / "b" / "CSGuru")
@@ -75,7 +97,7 @@ def test_server_works_on_external_project_and_serves_ui(tmp_path: Path, monkeypa
     project = _git_repo(tmp_path / "target")
     monkeypatch.setenv(paths.ENV_PROJECT, str(project))
     app = create_app()
-    with TestClient(app) as client:
+    with TestClient(app, headers={"X-Dagger-Token": app.state.api_auth_token}) as client:
         info = client.get("/api/project").json()
         assert info["project"] == str(project)
         assert info["state_dir"].startswith(str(isolated_dagger_home / "projects"))

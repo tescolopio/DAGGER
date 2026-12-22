@@ -1,6 +1,7 @@
 """Provider contracts and registry."""
 
 import asyncio
+import inspect
 from abc import ABC, abstractmethod
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
@@ -127,6 +128,10 @@ class ProviderRegistry:
                 ("agy", AgyCliRunner()),
                 ("api", OpenAICompatibleApiRunner()),
                 ("groq", OpenAICompatibleApiRunner()),
+                ("ollama", OpenAICompatibleApiRunner()),
+                ("lmstudio", OpenAICompatibleApiRunner()),
+                ("local", OpenAICompatibleApiRunner()),
+                ("openrouter", OpenAICompatibleApiRunner()),
             ):
                 self.register(name, runner)
 
@@ -152,6 +157,12 @@ class ProviderRegistry:
     ) -> str:
         runner = self.get(container.provider)
         try:
-            return await runner.run(container, task, usage_context=usage_context)
-        except TypeError:
+            parameters = inspect.signature(runner.run).parameters
+        except (TypeError, ValueError):
+            parameters = {}
+        if "usage_context" not in parameters and not any(
+            parameter.kind == inspect.Parameter.VAR_KEYWORD
+            for parameter in parameters.values()
+        ):
             return await runner.run(container, task)
+        return await runner.run(container, task, usage_context=usage_context)

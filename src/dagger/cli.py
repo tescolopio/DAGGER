@@ -65,6 +65,7 @@ def _launch(project: Path, host: str, port: int, open_browser: bool) -> None:
     ui_built = (paths.frontend_dist_dir() / "index.html").is_file()
     typer.echo(f"DAGGER  project: {project}")
     typer.echo(f"        state:   {paths.project_state_dir(project)}")
+    typer.echo(f"        models:  {url}/registry")
     if ui_built:
         typer.echo(f"        ui:      {url}")
     else:
@@ -262,13 +263,61 @@ def main(
     ),
 ) -> None:
     """Start DAGGER for the current repository and open its UI."""
-    if ctx.invoked_subcommand == "update":
+    if ctx.invoked_subcommand in {"update", "workspace", "standalone"}:
+        ctx.obj = project
         return
     root = _select_project(project)
     if ctx.invoked_subcommand is not None:
         return
     port_explicit = ctx.get_parameter_source("port") not in (None, ParameterSource.DEFAULT)
     _launch(root, host, _pick_port(host, port, port_explicit), open_browser=not no_browser)
+
+
+workspace_cli = typer.Typer(help="Manage standalone boards.")
+app.add_typer(workspace_cli, name="workspace")
+
+
+@workspace_cli.command("list")
+def workspace_list() -> None:
+    from dagger.workspaces import WorkspaceStore
+
+    boards = WorkspaceStore().read()
+    for board in boards.workspaces:
+        typer.echo(f"{'*' if board.id == boards.active_id else ' '} {board.id} {board.path}")
+
+
+@workspace_cli.command("add")
+def workspace_add(path: Path) -> None:
+    from dagger.workspaces import WorkspaceStore
+
+    try:
+        board = WorkspaceStore().add(path)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(f"{board.id} {board.path}")
+
+
+@workspace_cli.command("switch")
+def workspace_switch(key: str) -> None:
+    from dagger.workspaces import WorkspaceStore
+
+    try:
+        board = WorkspaceStore().switch(key)
+    except (KeyError, ValueError) as exc:
+        raise typer.BadParameter(f"Workspace unavailable: {key}") from exc
+    typer.echo(f"{board.id} {board.path}")
+
+
+@app.command()
+def standalone(
+    ctx: typer.Context,
+    host: str = typer.Option("127.0.0.1"),
+    port: int = typer.Option(_DEFAULT_PORT, min=1, max=65535),
+) -> None:
+    """Serve persistent boards. Use -C to select an initial workspace."""
+    from dagger.server import create_standalone_app
+
+    uvicorn.run(create_standalone_app(ctx.obj), host=host, port=port)
 
 
 @app.command("update")
@@ -301,6 +350,46 @@ def info() -> None:
     typer.echo(f"ui built:    {(paths.frontend_dist_dir() / 'index.html').is_file()}")
 
 
+identity_cli = typer.Typer(help="Manage local human and agent identities.")
+app.add_typer(identity_cli, name="identity")
+
+
+@identity_cli.command("enroll-owner")
+def identity_enroll_owner() -> None:
+    """Interactively enroll the first human Project Owner for this project."""
+    from dagger.db import DatabaseManager
+    from dagger.identity import LocalIdentityStore
+
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        typer.echo("Owner enrollment requires an interactive terminal.", err=True)
+        raise typer.Exit(2)
+    if typer.prompt("Type ENROLL FIRST PROJECT OWNER to continue") != "ENROLL FIRST PROJECT OWNER":
+        typer.echo("Owner enrollment cancelled.", err=True)
+        raise typer.Exit(1)
+    username = typer.prompt("Owner username").strip()
+    display_name = typer.prompt("Owner display name").strip()
+    password = typer.prompt("Owner passphrase", hide_input=True, confirmation_prompt=True)
+    project = paths.resolve_project()
+    db = DatabaseManager(paths.project_state_dir(project) / "dagger.sqlite3")
+
+    async def enroll() -> str:
+        await db.initialize()
+        try:
+            principal = await LocalIdentityStore(db).enroll_first_owner(
+                username, display_name, password
+            )
+            return principal.principal_id
+        finally:
+            await db.close()
+
+    try:
+        principal_id = asyncio.run(enroll())
+    except ValueError as exc:
+        typer.echo(f"Owner enrollment failed: {exc}", err=True)
+        raise typer.Exit(1) from exc
+    typer.echo(f"Project Owner enrolled: {username} ({principal_id})")
+
+
 async def _refresh() -> None:
     from dagger.agents.generator import AgentGenerator
     from dagger.db import DatabaseManager
@@ -329,7 +418,56 @@ def refresh() -> None:
     asyncio.run(_refresh())
 
 
-async def _run(goal: str) -> None:
+async def _discover(provider: str) -> None:
+    from dagger.agents.generator import AgentGenerator
+    from dagger.db import DatabaseManager
+    from dagger.providers.discovery import SERVICE_PROVIDER_BY_ID
+
+    pid = provider.strip().lower()
+    if pid not in SERVICE_PROVIDER_BY_ID:
+        raise typer.BadParameter(f"Unknown provider: {provider}")
+    project = paths.resolve_project()
+    async with DatabaseManager(paths.project_state_dir(project) / "dagger.sqlite3") as db:
+        generator = AgentGenerator(db, export_dir=paths.writable_containers_dir(project))
+        try:
+            result = await generator.refresh_provider(pid)
+            typer.echo(result.model_dump_json())
+        finally:
+            await generator.aclose()
+
+
+@app.command()
+def discover(provider: str) -> None:
+    """Probe one provider, save its catalog and print the discovery result."""
+    asyncio.run(_discover(provider))
+
+
+async def _roles(role: str | None, provider: str | None, model: str | None) -> None:
+    from dagger.db import DatabaseManager
+
+    async with DatabaseManager(paths.project_state_dir(paths.resolve_project()) / "dagger.sqlite3") as db:
+        if role is None and provider is None and model is None:
+            typer.echo(json.dumps(await db.list_role_assignments()))
+            return
+        if not role or not provider or not model:
+            raise typer.BadParameter("Supply ROLE PROVIDER MODEL together")
+        try:
+            typer.echo(json.dumps(await db.set_role_assignment(role, provider, model)))
+        except ValueError as exc:
+            raise typer.BadParameter(str(exc)) from exc
+
+
+@app.command()
+def roles(
+    role: str | None = typer.Argument(None),
+    provider: str | None = typer.Argument(None),
+    model: str | None = typer.Argument(None),
+) -> None:
+    """List assignments or set ROLE PROVIDER MODEL using a discovered LLM."""
+    asyncio.run(_roles(role, provider, model))
+
+
+async def _run(goal: str, task_id: str | None = None) -> None:
     from uuid import uuid4
 
     from dagger.schema import KanbanTask
@@ -338,18 +476,35 @@ async def _run(goal: str) -> None:
     application = create_app()
     async with application.router.lifespan_context(application):
         run_id = str(uuid4())
-        task = KanbanTask(title=goal, description=goal, status="Running", run_id=run_id)
-        await application.state.db.upsert_task(task)
-        state = await application.state.orchestrator.start(run_id, goal, kanban_id=task.task_id)
+        if task_id:
+            projects_store = getattr(application.state.db, "projects", None)
+            if projects_store is not None:
+                authorized, reason = await projects_store.is_task_development_authorized(task_id)
+                if not authorized:
+                    typer.echo(f"Error: {reason or 'Development execution is not authorized'}", err=True)
+                    raise typer.Exit(1)
+            task = await application.state.db.get_task(task_id)
+            if task is None:
+                typer.echo(f"Error: Task {task_id} not found", err=True)
+                raise typer.Exit(1)
+        else:
+            task = KanbanTask(title=goal, description=goal, status="Running", run_id=run_id)
+            await application.state.db.upsert_task(task)
+        try:
+            state = await application.state.orchestrator.start(run_id, goal, kanban_id=task.task_id)
+        except PermissionError as exc:
+            typer.echo(f"Error: {exc}", err=True)
+            raise typer.Exit(1) from exc
         typer.echo(json.dumps({"task_id": task.task_id, "run_id": run_id, "state": state}, default=str))
 
 
 @app.command()
 def run(
     goal: str = typer.Argument(..., help="Goal to execute."),
+    task_id: str | None = typer.Option(None, "--task-id", help="Existing task ID to execute."),
 ) -> None:
     """Create and start a Kanban task for the current repository."""
-    asyncio.run(_run(goal))
+    asyncio.run(_run(goal, task_id=task_id) if task_id is not None else _run(goal))
 
 
 async def _doctor(live: bool, as_json: bool) -> None:

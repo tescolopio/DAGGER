@@ -8,6 +8,7 @@ commands have the permissions of the DAGGER process.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import os
 import re
@@ -16,7 +17,10 @@ import signal
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Awaitable, Callable, Mapping, Sequence
+from typing import Any, Awaitable, Callable, Mapping, Sequence
+
+from dagger.agents.generator import infer_service_provider
+from dagger.schema import AgentContainer, MilestoneTask
 
 
 Executor = Callable[[str], Awaitable[str]]
@@ -24,8 +28,12 @@ Executor = Callable[[str], Awaitable[str]]
 SECRETS_ENV_VARS = frozenset({
     "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY",
     "GITHUB_TOKEN", "GH_TOKEN", "TAVILY_API_KEY", "GROQ_API_KEY",
-    "DAGGER_API_KEY", "DAGGER_API_BASE_URL", "DAGGER_LOCAL_API_KEY",
+    "OPENROUTER_API_KEY",
+    "DAGGER_API_KEY", "DAGGER_API_TOKEN", "DAGGER_SESSION_TOKEN",
+    "DAGGER_API_BASE_URL", "DAGGER_LOCAL_API_KEY",
     "DAGGER_LOCAL_BASE_URL", "COPILOT_GITHUB_TOKEN",
+    "COPILOT_PROVIDER_API_KEY", "COPILOT_PROVIDER_BEARER_TOKEN",
+    "COPILOT_PROVIDER_BASE_URL",
 })
 
 _NUMERIC_TEST_OPS: dict[str, str] = {
@@ -331,13 +339,55 @@ def _is_guardable_path(token: str, expected_artifacts: frozenset[str]) -> bool:
 def _tokenize_shell(command: str) -> list[str] | None:
     try:
         lexer = shlex.shlex(command, posix=True, punctuation_chars=";|&<>()")
-        lexer.whitespace_split = False
-        return list(lexer)
+        lexer.whitespace_split = True
+        # shlex groups adjacent punctuation, including nested closing parens
+        # and the semicolon following a subshell.
+        tokens = []
+        for word in lexer:
+            if re.fullmatch(r"[;|&()]+", word):
+                tokens.extend(re.findall(r"&&|[|][|]|.", word))
+            else:
+                tokens.append(word)
+        return tokens
     except ValueError:
         return None
 
 
-def _extract_file_content_paths(command: str, expected_artifacts: Sequence[str]) -> list[str]:
+def _shell_segments(tokens: Sequence[str]):
+    """Yield simple commands with their literal cwd, respecting subshell scope."""
+    directory = Path()
+    stack: list[Path] = []
+    segment: list[str] = []
+    for token in [*tokens, ";"]:
+        if not segment and token in {"do", "then", "else", "if", "while", "until"}:
+            continue
+        if token not in {"&&", "||", ";", "|", "(", ")", "{", "}"}:
+            segment.append(token)
+            continue
+        if segment:
+            if segment[0] == "cd" and len(segment) == 2:
+                directory /= segment[1]
+            else:
+                yield directory, segment
+            segment = []
+        if token == "(":
+            stack.append(directory)
+        elif token == ")" and stack:
+            directory = stack.pop()
+
+
+def milestone_write_paths(milestone: MilestoneTask) -> list[str]:
+    """Collect explicit scope and literal worktree targets from file checks."""
+    dod = milestone.dod
+    paths = [p.strip() for p in (*milestone.allowed_write_paths, *dod.expected_artifacts)]
+    for command in dod.verification_commands:
+        paths.extend(_extract_file_content_paths(command, (), infer_targets=True))
+    return list(dict.fromkeys(p for p in paths if p))
+
+
+def _extract_file_content_paths(
+    command: str, expected_artifacts: Sequence[str], *, infer_targets: bool = False,
+) -> list[str]:
     """Identify file paths inspected by file-content commands in `command`."""
     expected_set = frozenset(item.strip() for item in expected_artifacts if isinstance(item, str) and item.strip())
     tokens = _tokenize_shell(command)
@@ -347,26 +397,24 @@ def _extract_file_content_paths(command: str, expected_artifacts: Sequence[str])
             if isinstance(artifact, str) and artifact.strip() and artifact.strip() in command
         ]
 
-    # Split token stream into simple commands.
-    segments: list[list[str]] = []
-    current: list[str] = []
-    for tok in tokens:
-        if tok in {"&&", "||", ";", "|", "(", ")", "{", "}"}:
-            if current:
-                segments.append(current)
-                current = []
-        else:
-            current.append(tok)
-    if current:
-        segments.append(current)
-
     found: list[str] = []
 
     def _add(path: str) -> None:
-        if _is_guardable_path(path, expected_set) and path not in found:
+        if not _is_guardable_path(path.rstrip("/"), expected_set):
+            return
+        if infer_targets:
+            target = command_directory / path
+            if (target.is_absolute() or not target.parts or ".." in target.parts
+                    or target.parts[0] in {".git", ".dagger", ".venv", "node_modules"}
+                    or any(c in str(target) for c in "$*?[]`~")):
+                return
+            path = str(target) + ("/" if path.endswith("/") else "")
+        elif path.endswith("/"):
+            return
+        if path not in found:
             found.append(path)
 
-    for seg in segments:
+    for command_directory, seg in _shell_segments(tokens):
         # Strip leading negation and shell variable assignments.
         idx = 0
         while idx < len(seg) and seg[idx] == "!":
@@ -398,6 +446,15 @@ def _extract_file_content_paths(command: str, expected_artifacts: Sequence[str])
             continue
         prog = Path(argv[0]).name
         args = argv[1:]
+
+        if infer_targets:
+            if prog in {"test", "["} and len(args) >= 2 and args[0] in {"-s", "-f", "-e", "-d"}:
+                _add(args[1])
+            elif prog == "pytest" or args[:2] == ["-m", "pytest"] or args[:2] == ["run", "pytest"]:
+                for arg in args:
+                    path = arg.split("::", 1)[0]
+                    if path.endswith((".py", "/")):
+                        _add(path)
 
         if prog in _SCRIPT_INTERPRETERS:
             joined = " ".join(argv)
@@ -593,6 +650,22 @@ def _parse_simple_file_test(clause: str) -> tuple[str, str] | None:
     return None
 
 
+def _validate_safe_verification_command(command: str) -> None:
+    """Reject dangerous shell injection metacharacters in DoD verification commands."""
+    for token in ("`", "\n", "\r", "||"):
+        if token in command:
+            raise ValueError(f"Unsafe shell construct '{token}' in verification command")
+    if re.search(r"(?<![&])&(?![&])", command):
+        raise ValueError("Unsafe background operator '&' in verification command")
+    if re.search(r"(?:^|[;&|]\s*)(?:curl|wget|nc|ncat|eval|exec|rm\s+-rf)\b", command):
+        raise ValueError("Unsafe executable in verification command")
+    if re.search(r"(?:>>?|<)\s*(?:/|\.\.(?:/|$))", command):
+        raise ValueError("Unsafe shell redirection targeting absolute or parent path")
+    for sensitive in (".dagger/", "~/.ssh", "~/.codex", "~/.copilot", "~/.claude", "~/.gemini"):
+        if sensitive in command:
+            raise ValueError(f"Unsafe reference to sensitive path '{sensitive}' in verification command")
+
+
 def guard_verification_command(command: str, expected_artifacts: Sequence[str] = ()) -> str:
     """Normalize and guard a shell verification command.
 
@@ -601,6 +674,13 @@ def guard_verification_command(command: str, expected_artifacts: Sequence[str] =
     2. Ensures file-content checks require `test -s <path> && ...` first.
     """
     normalized = _rewrite_numeric_test_substitutions(command.strip())
+    _validate_safe_verification_command(normalized)
+    # Hoisting checks out of a loop or subshell changes variable and cwd scope.
+    tokens = _tokenize_shell(command) or []
+    if any(t in {"for", "while", "until", "do", "done", "cd"} for t in tokens):
+        return normalized
+    if normalized == command.strip() and any(t in {"(", ")"} for t in tokens):
+        return normalized
     paths = _extract_file_content_paths(normalized, expected_artifacts)
     if not paths:
         return normalized
@@ -887,6 +967,7 @@ class ProjectManager:
         workspace: str | Path = ".",
         max_hops: int = 3,
         command_timeout: float = 60,
+        dynamic_control_plane: Any | None = None,
     ) -> None:
         if not isinstance(max_hops, int) or isinstance(max_hops, bool) or max_hops < 0:
             raise ValueError("max_hops must be a non-negative integer")
@@ -899,7 +980,92 @@ class ProjectManager:
             raise ValueError("workspace must be an existing directory")
         self.max_hops = max_hops
         self.command_timeout = command_timeout
+        self.dynamic_control_plane = dynamic_control_plane
         self._last_failure_signatures: dict[tuple[str, str, str], tuple[int, str]] = {}
+
+    async def acquire_pm_lease(
+        self, project_id: str, holder_id: str, ttl_seconds: int = 120
+    ) -> Any:
+        """Acquire single-authoritative project_manager lease when dynamic control plane is configured."""
+        if self.dynamic_control_plane is None:
+            return None
+        return await self.dynamic_control_plane.failover.acquire_control_lease(
+            project_id, "project_manager", holder_id, ttl_seconds=ttl_seconds
+        )
+
+    async def recommend_milestone_assignments(
+        self,
+        milestones: list[MilestoneTask],
+        project_id: str = "default",
+        run_id: str = "pm-plan",
+    ) -> dict[str, Any]:
+        """Dynamically assign best qualified provider/model per milestone role/complexity."""
+        if self.dynamic_control_plane is None:
+            return {}
+        from dagger.dynamic.models import AssignmentRequest
+
+        assignments: dict[str, Any] = {}
+        for idx, milestone in enumerate(milestones):
+            explicit_role = getattr(milestone, "role", None)
+            if explicit_role:
+                role = str(explicit_role)
+            else:
+                text_blob = f"{getattr(milestone, 'title', '')} {getattr(milestone, 'description', '')}".lower()
+                is_ro = bool(getattr(milestone, "read_only", False)) or (
+                    ("review" in text_blob or "audit" in text_blob)
+                    and not getattr(milestone, "allowed_write_paths", None)
+                )
+                role = "reviewer" if is_ro else "developer"
+            task_id = (
+                getattr(milestone, "milestone_id", None)
+                or getattr(milestone, "id", None)
+                or f"milestone-{idx + 1}"
+            )
+            req = AssignmentRequest(
+                task_id=task_id,
+                run_id=run_id,
+                project_id=project_id,
+                role=role,
+                responsibility=(
+                    f"{getattr(milestone, 'title', task_id)}: "
+                    f"{getattr(milestone, 'description', '')}"
+                ).strip(),
+            )
+            assignments[task_id] = await self.dynamic_control_plane.assign_role(req)
+        return assignments
+
+    async def register_workstream_tasks(
+        self, db: Any, workstreams: list[dict[str, Any]]
+    ) -> list[str]:
+        """Create/update workstream tasks with dependencies & acceptance criteria in kanban_tasks."""
+        from uuid import uuid4
+        from dagger.schema import KanbanTask
+
+        created_ids: list[str] = []
+        for ws in workstreams:
+            task_id = str(ws.get("id") or f"ws-{uuid4().hex[:8]}")
+            task = KanbanTask(
+                task_id=task_id,
+                title=str(ws.get("title") or task_id),
+                description=str(ws.get("description") or ""),
+                status=ws.get("status", "Backlog"),
+            )
+            await db.upsert_task(task)
+            created_ids.append(task_id)
+        return created_ids
+
+    @staticmethod
+    def prefer_route(
+        candidates: list[AgentContainer], route: tuple[str, str] | None
+    ) -> list[AgentContainer]:
+        """Promote a matching eligible endpoint, retaining bounded fallback order."""
+        if route:
+            provider, model = route
+            for index, item in enumerate(candidates):
+                if infer_service_provider(item) == provider:
+                    preferred = item.model_copy(update={"model": model})
+                    return [preferred, *candidates[:index], *candidates[index + 1:]]
+        return candidates
 
     async def triage_questions(
         self,
@@ -1037,7 +1203,6 @@ class ProjectManager:
         skills_text: str = "",
     ) -> MilestoneDAG:
         """Ask the planner for a validated DAG of shared MilestoneTask models."""
-        from dagger.schema import MilestoneTask
 
         planner = executor or self.planner
         if planner is None:
@@ -1075,7 +1240,11 @@ class ProjectManager:
             + (f"Available Workspace Skills:\n{skills_text}\n" if skills_text else "")
             + json.dumps(prompt_payload, ensure_ascii=False)
         )
-        response = await planner(prompt)
+        planner_parameters = inspect.signature(planner).parameters
+        if "project_id" in planner_parameters:
+            response = await planner(prompt, project_id=getattr(task, "project_id", None) or "default")
+        else:
+            response = await planner(prompt)
         value = _parse_planner_json(response)
         if not isinstance(value, dict):
             raise ValueError("milestone plan must be an object")
@@ -1109,9 +1278,7 @@ class ProjectManager:
                 guard_verification_command(command, dod.expected_artifacts)
                 for command in dod.verification_commands
             ]
-            allowed_write_paths = list(
-                dict.fromkeys([*milestone.allowed_write_paths, *dod.expected_artifacts])
-            )
+            allowed_write_paths = milestone_write_paths(milestone)
             milestone = milestone.model_copy(
                 update={
                     "dod": dod.model_copy(update={"verification_commands": guarded_commands}),
@@ -1167,7 +1334,11 @@ class ProjectManager:
                     _text(command, "verification command"),
                     milestone.dod.expected_artifacts,
                 )
-                criterion = Criterion(guarded, ("/bin/sh", "-c", guarded))
+                if not any(ch in guarded for ch in ("|", "&", ";", ">", "<", "$", "*", "?", "(", ")", "\n")):
+                    argv = tuple(shlex.split(guarded))
+                    criterion = Criterion(guarded, argv if argv else ("/bin/sh", "-c", guarded))
+                else:
+                    criterion = Criterion(guarded, ("/bin/sh", "-c", guarded))
             except ValueError as exc:
                 commands.append(CommandEvidence(command, False, None, "", str(exc)))
                 continue
@@ -1257,49 +1428,71 @@ class ProjectManager:
         return Plan.from_dict(value, goal=goal)
 
     async def verify(self, task: PlannedTask) -> tuple[VerificationResult, ...]:
+        import tempfile
+
         results = []
-        for criterion in task.definition_of_done:
-            env = {key: value for key, value in os.environ.items() if key not in SECRETS_ENV_VARS}
-            try:
-                process = await asyncio.create_subprocess_exec(
-                    *criterion.command,
-                    cwd=self.workspace,
-                    env=env,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                    start_new_session=(os.name == "posix"),
-                )
-            except (OSError, ValueError) as exc:
-                results.append(VerificationResult(task.id, criterion, False, None, "", str(exc)))
-                continue
-            try:
-                stdout, stderr = await asyncio.wait_for(process.communicate(), self.command_timeout)
-                results.append(
-                    VerificationResult(
-                        task.id, criterion, process.returncode == 0, process.returncode,
-                        stdout.decode("utf-8", errors="replace"),
-                        stderr.decode("utf-8", errors="replace"),
-                    )
-                )
-            except (TimeoutError, asyncio.CancelledError) as exc:
-                if process.returncode is None:
+        with tempfile.TemporaryDirectory(prefix="dagger-dod-") as sandbox_dir:
+            for criterion in task.definition_of_done:
+                env = {
+                    key: value
+                    for key, value in os.environ.items()
+                    if key not in SECRETS_ENV_VARS and not key.startswith("COPILOT_PROVIDER_")
+                }
+                env["HOME"] = sandbox_dir
+                env["TMPDIR"] = sandbox_dir
+                env["XDG_CONFIG_HOME"] = sandbox_dir
+
+                def _apply_rlimits() -> None:
+                    if os.name != "posix":
+                        return
                     try:
-                        if os.name == "posix":
-                            os.killpg(process.pid, signal.SIGKILL)
-                        else:
-                            process.kill()
-                    except ProcessLookupError:
+                        import resource
+                        resource.setrlimit(resource.RLIMIT_CPU, (60, 60))
+                        resource.setrlimit(resource.RLIMIT_FSIZE, (100 * 1024 * 1024, 100 * 1024 * 1024))
+                    except (ValueError, OSError, ImportError):
                         pass
-                stdout, stderr = await process.communicate()
-                if isinstance(exc, asyncio.CancelledError):
-                    raise
-                results.append(
-                    VerificationResult(
-                        task.id, criterion, False, None,
-                        stdout.decode("utf-8", errors="replace"),
-                        stderr.decode("utf-8", errors="replace") + "\nVerification timed out",
+
+                try:
+                    process = await asyncio.create_subprocess_exec(
+                        *criterion.command,
+                        cwd=self.workspace,
+                        env=env,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE,
+                        start_new_session=(os.name == "posix"),
+                        preexec_fn=_apply_rlimits if os.name == "posix" else None,
                     )
-                )
+                except (OSError, ValueError) as exc:
+                    results.append(VerificationResult(task.id, criterion, False, None, "", str(exc)))
+                    continue
+                try:
+                    stdout, stderr = await asyncio.wait_for(process.communicate(), self.command_timeout)
+                    results.append(
+                        VerificationResult(
+                            task.id, criterion, process.returncode == 0, process.returncode,
+                            stdout.decode("utf-8", errors="replace"),
+                            stderr.decode("utf-8", errors="replace"),
+                        )
+                    )
+                except (TimeoutError, asyncio.CancelledError) as exc:
+                    if process.returncode is None:
+                        try:
+                            if os.name == "posix":
+                                os.killpg(process.pid, signal.SIGKILL)
+                            else:
+                                process.kill()
+                        except ProcessLookupError:
+                            pass
+                    stdout, stderr = await process.communicate()
+                    if isinstance(exc, asyncio.CancelledError):
+                        raise
+                    results.append(
+                        VerificationResult(
+                            task.id, criterion, False, None,
+                            stdout.decode("utf-8", errors="replace"),
+                            stderr.decode("utf-8", errors="replace") + "\nVerification timed out",
+                        )
+                    )
         return tuple(results)
 
     @staticmethod

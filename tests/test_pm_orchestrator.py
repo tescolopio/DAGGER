@@ -49,6 +49,26 @@ async def test_decompose_produces_valid_dag_and_concrete_dod():
 
 
 @pytest.mark.asyncio
+async def test_decompose_forwards_project_id_to_context_aware_planner():
+    project_ids = []
+
+    async def planner(prompt, *, project_id):
+        project_ids.append(project_id)
+        return json.dumps({"milestones": [
+            {"milestone_id": "a", "title": "First", "depends_on": [],
+             "dod": {"acceptance_criteria": ["exists"], "verification_commands": ["true"]}},
+            {"milestone_id": "b", "title": "Second", "depends_on": ["a"],
+             "dod": {"acceptance_criteria": ["works"], "verification_commands": ["true"]}},
+        ]})
+
+    await ProjectManager(planner=planner).decompose_goal(
+        KanbanTask(title="project goal", project_id="project-specific")
+    )
+
+    assert project_ids == ["project-specific"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("dependencies", [{"a": ["b"], "b": ["a"]}, {"a": ["missing"], "b": []}])
 async def test_decompose_rejects_invalid_dependencies(dependencies):
     async def planner(_):
@@ -189,7 +209,7 @@ async def test_verifier_strips_provider_credentials_but_preserves_path(monkeypat
                      verification_commands=["test -f README.md"])
     report = await ProjectManager(workspace=ROOT).audit_milestone(task, ROOT)
     assert report.status == "DOD_PASSED"
-    assert captured[0][0] == ("/bin/sh", "-c", "test -f README.md")
+    assert captured[0][0] == ("test", "-f", "README.md")
     assert "ANTHROPIC_API_KEY" not in captured[0][1]
     assert captured[0][1]["PATH"]
 
@@ -236,7 +256,7 @@ async def test_uv_pytest_check_is_passed_to_shell(monkeypatch):
                      verification_commands=["uv run pytest -v"])
     report = await ProjectManager(workspace=ROOT).audit_milestone(task, ROOT)
     assert report.status == "DOD_PASSED"
-    assert calls[0][0] == ("/bin/sh", "-c", "uv run pytest -v")
+    assert calls[0][0] == ("uv", "run", "pytest", "-v")
 
 
 @pytest.mark.asyncio
@@ -640,3 +660,79 @@ async def test_pm_plan_node_emits_stderr_card_log_on_planner_exception(tmp_path)
         assert len(stderr_logs) == 1
         assert stderr_logs[0]["provider"] == "agy"
         assert "planner returned invalid JSON" in stderr_logs[0]["text"]
+
+
+@pytest.mark.parametrize("command", [
+    'for f in a b; do test -s "$f" && grep ok "$f"; done',
+    '(cd sub && grep ok a) && (cd sub && grep ok b)',
+    'while read f; do grep ok "$f" && grep yes "$f"; done < list',
+])
+def test_compound_checks_preserve_shell_scope(command):
+    assert guard_verification_command(command) == command
+
+
+async def test_command_targets_join_planned_scope(tmp_path):
+    async def planner(_):
+        return json.dumps({"milestones": [
+            {"milestone_id": key, "title": key, "allowed_write_paths": ["lib/"],
+             "dod": {"acceptance_criteria": ["ok"], "expected_artifacts": ["a.py"],
+                     "verification_commands": [
+                         "test -s a.py && test -f b.py && grep -q ok 'a file.md' && test -d tests/"
+                     ]}}
+            for key in ("a", "b")
+        ]})
+
+    plan = await ProjectManager(planner=planner, workspace=tmp_path).decompose_goal(KanbanTask(title="x"))
+    assert plan.milestones[0].allowed_write_paths == ["lib/", "a.py", "b.py", "a file.md", "tests/"]
+
+
+def test_scoped_file_checks_only_add_literal_relative_targets():
+    from dagger.agents.orchestrator import Orchestrator
+
+    task = MilestoneTask(
+        title="Verify",
+        allowed_write_paths=["lib/"],
+        dod=DefinitionOfDone(
+            acceptance_criteria=["ok"],
+            expected_artifacts=["README.md"],
+            verification_commands=[
+                "(cd lib && grep ok file.py) && [ -f README.md ]",
+                "test -s ../escape && test -e /etc/passwd && test -s .dagger/config",
+                'for f in a b; do grep ok "$f"; done',
+                "uv run pytest -q tests/test_unit.py::test_one",
+            ],
+        ),
+    )
+    assert Orchestrator._target_paths(task) == ["lib/", "README.md", "lib/file.py", "tests/test_unit.py"]
+
+
+def test_nested_subshell_targets_restore_worktree_and_skip_shell_syntax():
+    from dagger.agents.project_manager import milestone_write_paths
+
+    task = milestone(
+        acceptance_criteria=["checks pass"],
+        expected_artifacts=["result.md"],
+        verification_commands=[
+            "((cd src && grep ok lib.py)) && test -s root.txt",
+            'for file in a b; do grep ok fixed.txt && test -s "$file"; done',
+            "python -m pytest tests/test_api.py::test_one && test -s ../outside",
+        ],
+    )
+    assert milestone_write_paths(task) == [
+        "result.md",
+        "src/lib.py",
+        "root.txt",
+        "fixed.txt",
+        "tests/test_api.py",
+    ]
+
+
+def test_numeric_rewrite_keeps_subshell_file_checks_local(tmp_path):
+    import subprocess
+
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    (sub / "file").write_text("ok\n")
+    command = """(cd sub && test "$(awk 'END{print NR}' file)" -ge 1 && grep ok file)"""
+    guarded = guard_verification_command(command)
+    assert subprocess.run(["sh", "-c", guarded], cwd=tmp_path).returncode == 0

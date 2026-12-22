@@ -818,6 +818,16 @@ export default function ContainerRegistry({
               </div>
 
               <div className="provider-detail">{p.detail || p.kind}</div>
+              {p.executable_path && (
+                <div className="provider-detail">
+                  Executable: <code>{p.executable_path}</code> · CLI version: {p.cli_version || 'Not reported'}
+                </div>
+              )}
+              {p.kind === 'subscription_cli' && (
+                <div className="provider-detail">
+                  Provider-side subscription allowance and reset window: Not reported
+                </div>
+              )}
               {p.base_url && (
                 <div className="provider-base-url" title={p.base_url}>
                   <code>{p.base_url}</code>
@@ -963,15 +973,18 @@ export default function ContainerRegistry({
       {/* 2. Usage, Quotas & Spend Trend */}
       <div className="registry-heading">
         <div>
-          <h2>Usage, quotas &amp; spend trend</h2>
-          <p>Rolling-window subscription utilization, 7-day metered spend, and downshift recommendations</p>
+          <h2>DAGGER-recorded usage &amp; spend trend</h2>
+          <p>
+            Local execution counts and configured soft limits; provider-side subscription allowances
+            and reset windows are not reported here.
+          </p>
         </div>
       </div>
 
       {usage ? (
         <div className="usage-grid">
           <div className="panel usage-card">
-            <h3>Subscription quotas (3h / 24h)</h3>
+            <h3>Recorded subscription calls (3h / 24h)</h3>
             <div className="quota-list">
               {usage.subscriptions.map(sub => {
                 const pct3h = Math.min(100, Math.round(sub.utilization_3h * 100));

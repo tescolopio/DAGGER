@@ -354,7 +354,22 @@ async def test_refresh_provider_persists_models_updates_urls_and_guards_downshif
             "qwen2.5-coder:7b",
         ]
 
-        # Refresh api -> updates base_url and stale model immediately
+        # Refresh api without paid_consumption_authorized -> updates base_url and stale model,
+        # but keeps metered_api container inactive (zero-spend protection)
+        res_api = await gen.refresh_provider("api")
+        assert res_api.status == "configured"
+        custom = await db.get_container("custom_api_agent")
+        assert custom is not None
+        assert custom.base_url == "https://new.example.test/v1"
+        assert custom.model == "custom-large"
+        assert custom.active is False
+
+        # Authorize paid consumption and re-refresh api -> activates custom_api_agent
+        from dagger.dynamic.models import ProjectProviderPolicy
+
+        await db.upsert_project_provider_policy(
+            ProjectProviderPolicy(project_id="default", paid_consumption_authorized=True)
+        )
         res_api = await gen.refresh_provider("api")
         assert res_api.status == "configured"
         custom = await db.get_container("custom_api_agent")

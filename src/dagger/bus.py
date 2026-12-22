@@ -11,6 +11,8 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from dagger.dynamic.governance import redact_secrets
+
 
 _CONTROL_NODES = frozenset({
     "initialize",
@@ -50,8 +52,9 @@ class EventBus:
             self._subscribers.discard(queue)
 
     def _broadcast(self, event: dict[str, Any]) -> None:
+        safe_event = redact_secrets(copy.deepcopy(event))
         for queue in self._subscribers:
-            queue.put_nowait(copy.deepcopy(event))
+            queue.put_nowait(copy.deepcopy(safe_event))
 
     @staticmethod
     def _is_control_node(label: str) -> bool:
@@ -204,7 +207,13 @@ class FileBus:
 
     def write(self, name: str, message: Any) -> Path:
         target = self._path(name)
-        data = json.dumps(message, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        try:
+            from dagger.dynamic.governance import redact_secrets
+
+            safe_message = redact_secrets(message)
+        except Exception:
+            safe_message = message
+        data = json.dumps(safe_message, ensure_ascii=False, allow_nan=False).encode("utf-8")
         staging = self.directory / f".handoff-{uuid.uuid4().hex}"
         try:
             fd = os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)

@@ -58,13 +58,19 @@ async def test_offline_system_assessment_invariants_and_cleanup(tmp_path: Path) 
     try:
         with (
             patch("dagger.diagnostics.discover_provider_models", new_callable=AsyncMock, side_effect=_mock_discovery),
-            patch("dagger.diagnostics.shutil.which", return_value=None),
+            patch(
+                "dagger.diagnostics.resolve_cli_executable",
+                side_effect=lambda provider: f"/nvm/bin/{provider}" if provider in {"codex", "copilot"} else None,
+            ),
         ):
             report = await run_system_assessment(workspace, db, live_probes=False)
         assert report.overall_status == "ok"
         assert report.live_probes is False
         assert len(report.providers) == 5
         assert all(p.probe_status == "skipped" for p in report.providers)
+        provider_map = {p.provider: p for p in report.providers}
+        assert provider_map["codex"].binary_available is True
+        assert provider_map["copilot"].binary_available is True
 
         inv_map = {i.name: i for i in report.invariants}
         assert inv_map["subscription_oauth_env_isolation"].ok is True
@@ -90,6 +96,32 @@ async def test_offline_system_assessment_invariants_and_cleanup(tmp_path: Path) 
         assert prov_map["write_capable"].cleanup_ok is True
 
         assert not any(c.container_id.startswith("diag-synth-") for c in await db.list_containers())
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_skillforge_integrity_uses_dagger_install_not_target_workspace(tmp_path: Path) -> None:
+    """A managed repository need not contain DAGGER's bundled SkillForge checkout."""
+    workspace = tmp_path / "ordinary-project"
+    workspace.mkdir()
+    install_root = tmp_path / "dagger-install"
+    skillforge = install_root / "external" / "SkillForge"
+    (skillforge / "skills").mkdir(parents=True)
+    (skillforge / "tools").mkdir()
+    (skillforge / "tools" / "validate_skills.py").write_text("# ok\n", encoding="utf-8")
+    db = DatabaseManager(tmp_path / "dagger.sqlite3")
+    await db.initialize()
+    try:
+        with (
+            patch("dagger.diagnostics.discover_provider_models", new_callable=AsyncMock, side_effect=_mock_discovery),
+            patch("dagger.diagnostics.resolve_cli_executable", return_value=None),
+            patch("dagger.paths.install_root", return_value=install_root),
+        ):
+            report = await run_system_assessment(workspace, db, live_probes=False)
+        skillforge_check = next(item for item in report.invariants if item.name == "skillforge_integrity")
+        assert skillforge_check.ok is True
+        assert str(skillforge) in skillforge_check.detail
     finally:
         await db.close()
 
@@ -128,7 +160,7 @@ async def test_groq_configured_discovery_and_live_probe_routing(tmp_path: Path) 
     try:
         with (
             patch("dagger.diagnostics.discover_provider_models", new_callable=AsyncMock, side_effect=_mock_discovery),
-            patch("dagger.diagnostics.shutil.which", return_value=None),
+            patch("dagger.diagnostics.resolve_cli_executable", return_value=None),
             patch("dagger.diagnostics._has_secret", side_effect=lambda k: k == "GROQ_API_KEY"),
             patch("dagger.providers.api_runner.OpenAICompatibleApiRunner.run", new_callable=AsyncMock) as mock_api_run,
         ):
@@ -172,7 +204,10 @@ async def test_live_assessment_degraded_on_probe_failure(tmp_path: Path) -> None
 
         with (
             patch("dagger.diagnostics.discover_provider_models", new_callable=AsyncMock, side_effect=_agy_auth),
-            patch("dagger.diagnostics.shutil.which", side_effect=lambda b: f"/usr/bin/{b}" if b == "agy" else None),
+            patch(
+                "dagger.diagnostics.resolve_cli_executable",
+                side_effect=lambda provider: f"/usr/bin/{provider}" if provider == "agy" else None,
+            ),
             patch("dagger.diagnostics._run_live_probe", new_callable=AsyncMock) as mock_probe,
         ):
             mock_probe.return_value = ("timeout", 25000.0, "Probe timed out")
@@ -194,7 +229,7 @@ def test_cli_doctor_json_and_summary(tmp_path: Path) -> None:
         patch("dagger.paths.resolve_project", return_value=workspace),
         patch("dagger.paths.project_state_dir", return_value=state_dir),
         patch("dagger.diagnostics.discover_provider_models", new_callable=AsyncMock, side_effect=_mock_discovery),
-        patch("dagger.diagnostics.shutil.which", return_value=None),
+        patch("dagger.diagnostics.resolve_cli_executable", return_value=None),
     ):
         res_json = runner.invoke(cli.app, ["doctor", "--json"])
         assert res_json.exit_code == 0, res_json.output
@@ -219,10 +254,10 @@ def test_api_system_health_audit_endpoint(tmp_path: Path) -> None:
         patch("dagger.paths.resolve_project", return_value=workspace),
         patch("dagger.paths.project_state_dir", return_value=tmp_path / "data"),
         patch("dagger.diagnostics.discover_provider_models", new_callable=AsyncMock, side_effect=_mock_discovery),
-        patch("dagger.diagnostics.shutil.which", return_value=None),
+        patch("dagger.diagnostics.resolve_cli_executable", return_value=None),
     ):
         app = create_app()
-        with TestClient(app) as client:
+        with TestClient(app, headers={"X-Dagger-Token": app.state.api_auth_token}) as client:
             resp = client.get("/api/system/health-audit?live=false")
             assert resp.status_code == 200
             data = resp.json()
@@ -281,7 +316,7 @@ async def test_copilot_probe_prefers_universal_models_and_omits_default_model(tm
 
         with (
             patch("dagger.diagnostics.discover_provider_models", new_callable=AsyncMock, side_effect=_copilot_with_universal),
-            patch("dagger.diagnostics.shutil.which", side_effect=lambda b: "/usr/bin/copilot" if b == "copilot" else None),
+            patch("dagger.diagnostics.resolve_cli_executable", side_effect=lambda provider: "/usr/bin/copilot" if provider == "copilot" else None),
             patch("dagger.diagnostics._run_live_probe", new_callable=AsyncMock) as mock_probe,
         ):
             mock_probe.return_value = ("ok", 10.0, None)
@@ -299,7 +334,7 @@ async def test_copilot_probe_prefers_universal_models_and_omits_default_model(tm
 
         with (
             patch("dagger.diagnostics.discover_provider_models", new_callable=AsyncMock, side_effect=_copilot_only_sonnet),
-            patch("dagger.diagnostics.shutil.which", side_effect=lambda b: "/usr/bin/copilot" if b == "copilot" else None),
+            patch("dagger.diagnostics.resolve_cli_executable", side_effect=lambda provider: "/usr/bin/copilot" if provider == "copilot" else None),
             patch("dagger.diagnostics._run_live_probe", new_callable=AsyncMock) as mock_probe,
         ):
             mock_probe.return_value = ("ok", 10.0, None)

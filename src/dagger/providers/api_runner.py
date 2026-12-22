@@ -8,7 +8,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from dagger.schema import UsageEvent
-from dagger.vault import get_vault_credential
+from dagger.vault import get_vault_credential, validate_base_url
 
 from .base import (
     BaseProvider,
@@ -18,6 +18,34 @@ from .base import (
     estimate_cost_usd,
     estimate_tokens,
 )
+
+
+_DEFAULT_PROVIDER_BASE_URLS: dict[str, str] = {
+    "groq": "https://api.groq.com/openai/v1",
+    "ollama": "http://127.0.0.1:11434/v1",
+    "lmstudio": "http://127.0.0.1:1234/v1",
+    "local": "http://127.0.0.1:8080/v1",
+    "openrouter": "https://openrouter.ai/api/v1",
+}
+
+_ALLOWED_API_KEY_ENVS: frozenset[str] = frozenset({
+    "GROQ_API_KEY",
+    "OPENROUTER_API_KEY",
+    "DAGGER_API_KEY",
+    "DAGGER_LOCAL_API_KEY",
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "GEMINI_API_KEY",
+    "TEST_API_KEY",
+})
+
+
+def _resolve_allowed_api_key(env_name: str | None) -> str | None:
+    if not env_name:
+        return None
+    if env_name not in _ALLOWED_API_KEY_ENVS:
+        raise ProviderError(f"Disallowed api_key_env: {env_name}")
+    return os.getenv(env_name) or get_vault_credential(env_name)
 
 
 def _raise_api_error(message: str, detail: str = "") -> None:
@@ -40,47 +68,45 @@ class OpenAICompatibleApiRunner(BaseProvider):
         is_groq = container.provider == "groq" or (
             container.base_url and "api.groq.com" in container.base_url
         )
-        is_local = getattr(container, "cost_tier", "metered_api") == "local_free"
-        if is_groq:
-            base_url = container.base_url or "https://api.groq.com/openai/v1"
+        is_local = (
+            container.provider in ("ollama", "lmstudio", "local")
+            or getattr(container, "cost_tier", "metered_api") == "local_free"
+        )
+        if container.base_url:
+            base_url = container.base_url
+        elif container.provider in _DEFAULT_PROVIDER_BASE_URLS:
+            base_url = _DEFAULT_PROVIDER_BASE_URLS[container.provider]
+        elif is_groq:
+            base_url = _DEFAULT_PROVIDER_BASE_URLS["groq"]
         elif is_local:
-            base_url = container.base_url or "http://127.0.0.1:8080/v1"
+            base_url = _DEFAULT_PROVIDER_BASE_URLS["local"]
         else:
             base_url = (
-                container.base_url
-                or get_vault_credential("DAGGER_API_BASE_URL")
-                or "http://127.0.0.1:8080/v1"
+                get_vault_credential("DAGGER_API_BASE_URL")
+                or _DEFAULT_PROVIDER_BASE_URLS["local"]
             )
         try:
-            parsed_url = urlsplit(base_url)
-            if (
-                parsed_url.scheme not in ("http", "https")
-                or not parsed_url.hostname
-                or parsed_url.username is not None
-                or parsed_url.password is not None
-            ):
-                raise ValueError
-        except ValueError:
-            raise ProviderError("API base URL must be an HTTP(S) URL without embedded credentials") from None
+            base_url = validate_base_url(base_url)
+            host = (urlsplit(base_url).hostname or "").lower()
+            if host.startswith("169.254.") or host in ("metadata.google.internal", "0.0.0.0"):
+                raise ValueError("link-local or metadata host is blocked")
+        except ValueError as exc:
+            raise ProviderError(f"Invalid API base URL: {exc}") from None
         if not container.model:
             raise ProviderError("API model is not configured")
         headers = {}
-        if is_groq:
-            api_key = (
-                (os.getenv(container.api_key_env) if container.api_key_env else None)
-                or get_vault_credential("GROQ_API_KEY")
-            )
-            if api_key:
-                headers["Authorization"] = "Bearer " + api_key
-        elif container.provider == "api":
-            if container.api_key_env:
-                api_key = os.getenv(container.api_key_env)
-            elif not is_local:
-                api_key = get_vault_credential("DAGGER_API_KEY")
-            else:
-                api_key = None
-            if api_key:
-                headers["Authorization"] = "Bearer " + api_key
+        if container.api_key_env and container.provider in ("api", "groq", "openrouter", "ollama", "lmstudio", "local"):
+            api_key = _resolve_allowed_api_key(container.api_key_env)
+        elif is_groq:
+            api_key = get_vault_credential("GROQ_API_KEY")
+        elif container.provider == "openrouter":
+            api_key = os.getenv("OPENROUTER_API_KEY") or get_vault_credential("OPENROUTER_API_KEY")
+        elif container.provider == "api" and not is_local:
+            api_key = get_vault_credential("DAGGER_API_KEY")
+        else:
+            api_key = None
+        if api_key:
+            headers["Authorization"] = "Bearer " + api_key
         messages = []
         if container.system_prompt:
             messages.append({"role": "system", "content": container.system_prompt})
@@ -92,7 +118,25 @@ class OpenAICompatibleApiRunner(BaseProvider):
             (container.system_prompt + "\n" if container.system_prompt else "") + task.prompt
         )
         out_tok = 0
-        ctx = usage_context or {}
+        ctx = usage_context if usage_context is not None else {}
+        request_body: dict[str, Any] = {"model": container.model, "messages": messages}
+        structured_output_schema = getattr(task, "structured_output_schema", None)
+        if container.provider == "ollama" and structured_output_schema is not None:
+            request_body["temperature"] = 0
+            if getattr(task, "structured_output_mode", "auto") == "json_object":
+                request_body["response_format"] = {"type": "json_object"}
+                ctx["generation_method"] = "native_json_object"
+            else:
+                request_body["response_format"] = {
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "dagger_project_response",
+                        "schema": structured_output_schema,
+                    },
+                }
+                ctx["generation_method"] = "native_json_schema"
+        elif structured_output_schema is not None:
+            ctx["generation_method"] = "prompt_json"
         try:
             async with self.semaphore(container.max_concurrency):
                 try:
@@ -100,10 +144,24 @@ class OpenAICompatibleApiRunner(BaseProvider):
                         response = await client.post(
                             f"{base_url.rstrip('/')}/chat/completions",
                             headers=headers,
-                            json={"model": container.model, "messages": messages},
+                            json=request_body,
                         )
                     if response.is_error:
                         _raise_api_error(f"API provider returned HTTP {response.status_code}", response.text)
+                    raw_headers = getattr(response, "headers", None)
+                    rl_headers = (
+                        {
+                            k.lower(): v
+                            for k, v in raw_headers.items()
+                            if k.lower().startswith("x-ratelimit-")
+                        }
+                        if hasattr(raw_headers, "items")
+                        else {}
+                    )
+                    if rl_headers:
+                        self.last_ratelimit_headers = rl_headers
+                        if isinstance(usage_context, dict):
+                            usage_context["ratelimit_headers"] = rl_headers
                     payload = response.json()
                     if payload.get("error"):
                         _raise_api_error("API provider returned an error", str(payload["error"]))
@@ -114,6 +172,9 @@ class OpenAICompatibleApiRunner(BaseProvider):
                         if isinstance(usage_obj.get("completion_tokens"), int):
                             out_tok = usage_obj["completion_tokens"]
                     result = payload["choices"][0]["message"]["content"]
+                    finish_reason = payload["choices"][0].get("finish_reason")
+                    if finish_reason in {"stop", "length", "content_filter", "tool_calls"}:
+                        ctx["finish_reason"] = finish_reason
                     if not isinstance(result, str):
                         raise ValueError("response content is not text")
                     result_text = result

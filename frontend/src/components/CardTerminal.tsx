@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowDown, Check, Copy, Terminal } from 'lucide-react';
 import type { CardLogChannel, CardLogEntry, Task } from '../types';
 
-type FilterTab = 'all' | 'dialogue' | 'terminal' | 'system';
+type FilterTab = 'all' | 'handoffs' | 'dialogue' | 'terminal' | 'system';
 
 const PROVIDER_COLORS: Record<string, string> = {
   claude: '#d97757',
@@ -125,6 +125,7 @@ export default function CardTerminal({
 
   const filteredLogs = useMemo(() => {
     if (filter === 'all') return logs;
+    if (filter === 'handoffs') return logs.filter(entry => entry.node_id === 'handoff_transcript');
     if (filter === 'dialogue') return logs.filter(entry => entry.channel === 'dialogue');
     if (filter === 'system') return logs.filter(entry => entry.channel === 'system');
     return logs.filter(
@@ -180,6 +181,7 @@ export default function CardTerminal({
             [
               { id: 'all', label: 'All' },
               { id: 'dialogue', label: 'Dialogue' },
+              { id: 'handoffs', label: 'Handoffs' },
               { id: 'terminal', label: 'Terminal' },
               { id: 'system', label: 'System' },
             ] as { id: FilterTab; label: string }[]
@@ -229,7 +231,8 @@ export default function CardTerminal({
           ) : (
             filteredLogs.map(entry => {
               const color = getProviderColor(entry.provider, entry.node_id);
-              const tagLabel = entry.provider && entry.provider !== 'system'
+              const tagLabel = entry.node_id === 'handoff_transcript' ? 'Handoff'
+                : entry.provider && entry.provider !== 'system'
                 ? `${entry.provider}:${entry.node_id}`
                 : entry.node_id || entry.provider || 'system';
               return (

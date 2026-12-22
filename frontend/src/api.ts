@@ -1,10 +1,16 @@
+import { projectApi } from './api/project';
 import type {
   Agent,
+  AssignmentDecision,
+  AuthoritativeLease,
   BulkToggleContainersRequest,
   BulkToggleContainersResponse,
   Capability,
   CardLogsResponse,
   DownshiftResponse,
+  DynamicProviderDescriptor,
+  FailoverEvent,
+  GovernanceAuditEvent,
   GraphEvent,
   IntakeAttachment,
   IntakeCommitTasksResponse,
@@ -13,16 +19,22 @@ import type {
   IntakeThread,
   IntakeThreadDetailResponse,
   IntakeThreadsResponse,
+  ModelCapabilityProfile,
   ModelsResponse,
   PatchContainerRequest,
   PatchContainerResponse,
+  PerformanceSummary,
+  ProjectProviderPolicy,
   ProviderCredentialResponse,
   ProviderLoginResponse,
   ProviderStatus,
   QuestionAnswer,
   RefreshRegistryResponse,
+  ResourceOverview,
+  RolePolicy,
   RolodexResponse,
   SkillsResponse,
+  SpendingLimitConfig,
   Task,
   TaskStatus,
   UsageSummary,
@@ -61,9 +73,75 @@ function extractErrorMessage(text: string, status: number): string {
   return trimmed;
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
+let sessionBootstrapped = false;
+
+export interface LocalIdentityStatus {
+  authenticated: boolean;
+  owner_enrollment_required: boolean;
+  identity: {
+    id: string;
+    kind: 'human' | 'agent';
+    display_name: string;
+    username: string | null;
+    instance_owner: boolean;
+  } | null;
+}
+
+export async function ensureSession(): Promise<void> {
+  if (sessionBootstrapped) return;
+  const res = await fetch('/api/auth/session', { credentials: 'same-origin' });
+  if (!res.ok) {
+    const text = await res.text();
+    throw new Error(extractErrorMessage(text, res.status));
+  }
+  sessionBootstrapped = true;
+}
+
+export async function identityStatus(): Promise<LocalIdentityStatus> {
+  const response = await fetch('/api/auth/identity', { credentials: 'same-origin' });
+  if (!response.ok) {
+    const text = await response.text();
+    throw new Error(extractErrorMessage(text, response.status));
+  }
+  return response.json() as Promise<LocalIdentityStatus>;
+}
+
+export async function login(username: string, password: string): Promise<LocalIdentityStatus> {
+  const response = await fetch('/api/auth/login', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username, password }),
+  });
+  if (!response.ok) {
+    const text = await response.text();
+    throw new Error(extractErrorMessage(text, response.status));
+  }
+  return response.json() as Promise<LocalIdentityStatus>;
+}
+
+export async function acceptInvitation(
+  invitation: string,
+  password: string,
+): Promise<LocalIdentityStatus> {
+  const response = await fetch('/api/auth/accept-invitation', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ invitation, password }),
+  });
+  if (!response.ok) {
+    const text = await response.text();
+    throw new Error(extractErrorMessage(text, response.status));
+  }
+  return response.json() as Promise<LocalIdentityStatus>;
+}
+
+export async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  await ensureSession();
   const response = await fetch(path, {
     ...init,
+    credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json', ...init?.headers },
   });
   if (!response.ok) {
@@ -139,6 +217,8 @@ export const api = {
     title?: string;
     provider_id?: string | null;
     model?: string | null;
+    selection_mode?: 'AUTOMATIC' | 'PROVIDER_PREFERENCE' | 'MANUAL';
+    allow_fallback?: boolean;
     grill_mode?: boolean;
   }) =>
     request<IntakeThread>('/api/intake/threads', {
@@ -153,6 +233,8 @@ export const api = {
       title?: string;
       provider_id?: string | null;
       model?: string | null;
+      selection_mode?: 'AUTOMATIC' | 'PROVIDER_PREFERENCE' | 'MANUAL';
+      allow_fallback?: boolean;
       grill_mode?: boolean;
     },
   ) =>
@@ -166,6 +248,8 @@ export const api = {
       content: string;
       provider_id?: string | null;
       model?: string | null;
+      selection_mode?: 'AUTOMATIC' | 'PROVIDER_PREFERENCE' | 'MANUAL';
+      allow_fallback?: boolean;
       grill_mode?: boolean;
       attachments?: IntakeAttachment[];
       question_answers?: QuestionAnswer[];
@@ -239,4 +323,101 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ ...agent, active: !agent.active }),
     }),
+  dynamic: {
+    providers: () =>
+      request<{ providers: DynamicProviderDescriptor[]; last_discovered_at: string | null }>('/api/dynamic/providers'),
+    discoverProviders: () =>
+      request<{ providers: DynamicProviderDescriptor[]; discovered_count: number }>('/api/dynamic/providers/discover', {
+        method: 'POST',
+      }),
+    capabilities: () =>
+      request<{ dimensions: string[]; profiles: ModelCapabilityProfile[] }>('/api/dynamic/capabilities'),
+    updateCapability: (profileKey: string, payload: Partial<ModelCapabilityProfile>) =>
+      request<{ profile: ModelCapabilityProfile }>(`/api/dynamic/capabilities/${encodeURIComponent(profileKey)}`, {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      }),
+    resources: (projectId = 'default') =>
+      request<ResourceOverview>(`/api/dynamic/resources?project_id=${encodeURIComponent(projectId)}`),
+    updateSpendingLimit: (payload: Partial<SpendingLimitConfig> & { scope_id: string }) =>
+      request<{ limit: SpendingLimitConfig }>('/api/dynamic/resources/limits', {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      }),
+    assignments: (projectId = 'default', limit = 50) =>
+      request<{
+        decisions: AssignmentDecision[];
+        active_leases: AuthoritativeLease[];
+        policies: RolePolicy[];
+        project_policy: ProjectProviderPolicy | null;
+      }>(`/api/dynamic/assignments?project_id=${encodeURIComponent(projectId)}&limit=${limit}`),
+    evaluateAssignment: (payload: {
+      project_id?: string;
+      run_id: string;
+      task_id: string;
+      role: string;
+      responsibility?: string;
+      scheduling_strategy?: string;
+      required_context_tokens?: number;
+      requires_tools?: boolean;
+      requires_vision?: boolean;
+      required_capabilities?: Record<string, number>;
+      preferred_capabilities?: Record<string, number>;
+      excluded_providers?: string[];
+    }) =>
+      request<{ decision: AssignmentDecision }>('/api/dynamic/assignments/evaluate', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }),
+    reassign: (payload: {
+      project_id?: string;
+      run_id: string;
+      task_id: string;
+      role: string;
+      responsibility?: string;
+      target_provider_id?: string;
+      target_model_id?: string;
+      reason?: string;
+    }) =>
+      request<{ decision: AssignmentDecision; failover: FailoverEvent | null }>('/api/dynamic/assignments/reassign', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }),
+    policies: (projectId = 'default') =>
+      request<{
+        role_policies: RolePolicy[];
+        project_policy: ProjectProviderPolicy | null;
+        scheduling_strategies: string[];
+      }>(`/api/dynamic/policies?project_id=${encodeURIComponent(projectId)}`),
+    updateRolePolicy: (role: string, payload: Partial<RolePolicy>) =>
+      request<{ policy: RolePolicy }>(`/api/dynamic/policies/role/${encodeURIComponent(role)}`, {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      }),
+    updateProjectPolicy: (projectId: string, payload: Partial<ProjectProviderPolicy>) =>
+      request<{ policy: ProjectProviderPolicy }>(`/api/dynamic/policies/project/${encodeURIComponent(projectId)}`, {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      }),
+    analytics: (role?: string, providerId?: string) => {
+      const params = new URLSearchParams();
+      if (role) params.set('role', role);
+      if (providerId) params.set('provider_id', providerId);
+      const q = params.toString();
+      return request<{ summaries: PerformanceSummary[]; comparisons: Array<Record<string, unknown>> }>(
+        `/api/dynamic/analytics${q ? `?${q}` : ''}`,
+      );
+    },
+    failovers: (runId?: string, taskId?: string, limit = 50) => {
+      const params = new URLSearchParams({ limit: String(limit) });
+      if (runId) params.set('run_id', runId);
+      if (taskId) params.set('task_id', taskId);
+      return request<{ events: FailoverEvent[]; leases: AuthoritativeLease[] }>(`/api/dynamic/failovers?${params.toString()}`);
+    },
+    audit: (projectId = 'default', limit = 100) =>
+      request<{ events: GovernanceAuditEvent[] }>(
+        `/api/dynamic/audit?project_id=${encodeURIComponent(projectId)}&limit=${limit}`,
+      ),
+  },
+  projects: projectApi,
 };

@@ -47,16 +47,47 @@ def test_registry():
         registry.get("missing")
 
 
+async def test_registry_does_not_repeat_a_provider_after_an_internal_type_error(agent, task):
+    class BrokenRunner(CodexCliRunner):
+        calls = 0
+
+        async def run(self, container, task, *, usage_context=None):
+            self.calls += 1
+            raise TypeError("provider execution failed")
+
+    registry = ProviderRegistry(defaults=False)
+    runner = BrokenRunner()
+    registry.register("codex", runner)
+    agent.provider = "codex"
+
+    with pytest.raises(TypeError, match="provider execution failed"):
+        await registry.run(agent, task, usage_context={})
+    assert runner.calls == 1
+
+
+async def test_registry_supports_legacy_provider_without_usage_context(agent, task):
+    class LegacyRunner(CodexCliRunner):
+        async def run(self, container, task):
+            return "legacy result"
+
+    registry = ProviderRegistry(defaults=False)
+    registry.register("codex", LegacyRunner())
+    agent.provider = "codex"
+    assert await registry.run(agent, task, usage_context={}) == "legacy result"
+
+
 @pytest.mark.parametrize(
     ("runner", "expected", "stdout", "removed"),
     [
-        (ClaudeCliRunner, ["claude", "-p", "Be concise\n\nExplain", "--output-format", "json", "--allowedTools", "Read,Write", "--permission-mode", "acceptEdits"], '{"result":"answer"}', ["ANTHROPIC_API_KEY"]),
-        (GeminiCliRunner, ["gemini", "-p", "Be concise\n\nExplain", "--output-format", "json"], '{"response":"answer"}', ["GEMINI_API_KEY", "GOOGLE_API_KEY"]),
+        (ClaudeCliRunner, ["claude", "-p", "Be concise\n\nExplain", "--output-format", "json", "--allowedTools", "Read,Write", "--permission-mode", "acceptEdits", "--model", "model"], '{"result":"answer"}', ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"]),
+        (GeminiCliRunner, ["gemini", "-p", "Be concise\n\nExplain", "--output-format", "json", "--model", "model"], '{"response":"answer"}', ["GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENAI_USE_VERTEXAI"]),
         (CopilotCliRunner, ["copilot", "-p", "Be concise\n\nExplain", "--silent", "--allow-tool", "write", "--model", "model"], "answer", ["GITHUB_TOKEN", "GH_TOKEN"]),
     ],
 )
 async def test_cli_commands_and_credentials(monkeypatch, agent, task, runner, expected, stdout, removed):
     seen = {}
+    if runner is GeminiCliRunner:
+        monkeypatch.setattr("dagger.providers.cli_runners.resolve_cli_executable", lambda provider: "gemini")
 
     class Process:
         returncode = 0
@@ -108,7 +139,8 @@ async def test_codex_output_file_and_cleanup(monkeypatch, tmp_path, agent, task)
 
     async def create(*args, **kwargs):
         assert list(args[:5]) == ["codex", "exec", "--sandbox", "workspace-write", "--output-last-message"]
-        assert args[6] == "Be concise\n\nExplain"
+        assert list(args[6:-1]) == ["--skip-git-repo-check", "--color", "never", "--model", "model", "--"]
+        assert args[-1] == "Be concise\n\nExplain"
         assert "OPENAI_API_KEY" not in kwargs["env"]
         paths.append(Path(args[5]))
         assert paths[-1].parent == Path.cwd()
@@ -137,7 +169,7 @@ async def test_cli_rate_limit_markers(monkeypatch, agent, task, message):
         await ClaudeCliRunner().run(agent, task)
 
 
-@pytest.mark.parametrize(("stdout", "stderr"), [(b"rate_limit", b"unrelated"), (b"{}", b"usage limit")])
+@pytest.mark.parametrize(("stdout", "stderr"), [(b"{}", b"usage limit")])
 async def test_cli_rate_limit_with_success_exit(monkeypatch, agent, task, stdout, stderr):
     class Process:
         returncode = 0
@@ -151,6 +183,21 @@ async def test_cli_rate_limit_with_success_exit(monkeypatch, agent, task, stdout
     monkeypatch.setattr(asyncio, "create_subprocess_exec", create)
     with pytest.raises(ProviderRateLimitError):
         await ClaudeCliRunner().run(agent, task)
+
+
+async def test_cli_success_exit_nonempty_stdout_does_not_false_positive_rate_limit(monkeypatch, agent, task):
+    class Process:
+        returncode = 0
+
+        async def communicate(self):
+            return b"rate_limit", b"unrelated"
+
+    async def create(*args, **kwargs):
+        return Process()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", create)
+    result = await ClaudeCliRunner().run(agent, task)
+    assert result == "rate_limit"
 
 
 @pytest.mark.parametrize("stdout", ["plain text", '{"other":"value"}'])
@@ -325,6 +372,62 @@ async def test_api_uses_configured_endpoint_and_key(monkeypatch, agent, task):
             {"role": "user", "content": "Explain"},
         ],
     }
+
+
+@respx.mock
+async def test_ollama_uses_requested_json_schema_and_records_finish_reason(agent, task):
+    agent.provider = "ollama"
+    agent.cost_tier = "local_free"
+    schema = {"type": "object", "properties": {"answer": {"type": "string"}}}
+    task.structured_output_schema = schema
+    route = respx.post("http://127.0.0.1:11434/v1/chat/completions").mock(
+        return_value=httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": '{"answer":"yes"}'}, "finish_reason": "stop"}]},
+        )
+    )
+    metadata = {}
+
+    assert await OpenAICompatibleApiRunner().run(agent, task, usage_context=metadata) == '{"answer":"yes"}'
+    request = json.loads(route.calls.last.request.content)
+    assert request["response_format"] == {
+        "type": "json_schema",
+        "json_schema": {"name": "dagger_project_response", "schema": schema},
+    }
+    assert request["temperature"] == 0
+    assert metadata["generation_method"] == "native_json_schema"
+    assert metadata["finish_reason"] == "stop"
+
+
+@respx.mock
+async def test_other_openai_compatible_providers_do_not_receive_ollama_schema(agent, task):
+    agent.provider = "local"
+    agent.cost_tier = "local_free"
+    task.structured_output_schema = {"type": "object"}
+    route = respx.post("http://127.0.0.1:8080/v1/chat/completions").mock(
+        return_value=httpx.Response(200, json={"choices": [{"message": {"content": "{}"}}]})
+    )
+    metadata = {}
+
+    await OpenAICompatibleApiRunner().run(agent, task, usage_context=metadata)
+    assert "response_format" not in json.loads(route.calls.last.request.content)
+    assert metadata["generation_method"] == "prompt_json"
+
+
+@respx.mock
+async def test_ollama_json_object_mode_retains_independent_schema_validation_contract(agent, task):
+    agent.provider = "ollama"
+    agent.cost_tier = "local_free"
+    task.structured_output_schema = {"type": "object"}
+    task.structured_output_mode = "json_object"
+    route = respx.post("http://127.0.0.1:11434/v1/chat/completions").mock(
+        return_value=httpx.Response(200, json={"choices": [{"message": {"content": "{}"}}]})
+    )
+    metadata = {}
+
+    await OpenAICompatibleApiRunner().run(agent, task, usage_context=metadata)
+    assert json.loads(route.calls.last.request.content)["response_format"] == {"type": "json_object"}
+    assert metadata["generation_method"] == "native_json_object"
 
 
 @respx.mock

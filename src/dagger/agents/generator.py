@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timezone
 import html
-import json
 import logging
 import os
 from pathlib import Path
@@ -38,6 +37,7 @@ from dagger.providers.discovery import (
     has_gemini_subscription_auth,
     is_auth_output_healthy,
 )
+from dagger.providers.executables import resolve_cli_executable
 from dagger.schema import AgentContainer, AvailableModel, EndpointCapability
 from dagger.vault import get_base_url, get_vault_credential, load_vault_credentials
 
@@ -45,6 +45,7 @@ if TYPE_CHECKING:
     from dagger.db import DatabaseManager
 
 logger = logging.getLogger(__name__)
+DEFAULT_CODEX_MODEL = "gpt-6.3-astra"
 DEFAULT_SEED_PATH = Path(__file__).resolve().parents[3] / "containers" / "seed_containers.yaml"
 _GENERATORS: dict[str, "AgentGenerator"] = {}
 _AUTH_COMMANDS = {
@@ -81,7 +82,7 @@ _COST_RANK_BY_TIER: dict[str, int] = {
 }
 _CLI_BASELINES = {
     "claude": ("claude-sonnet-4-5", 200_000, ["architecture", "reasoning"], ["Requires Claude CLI authentication"]),
-    "codex": ("gpt-5-codex", 128_000, ["coding", "testing"], ["Requires Codex CLI authentication"]),
+    "codex": (DEFAULT_CODEX_MODEL, 128_000, ["coding", "testing"], ["Requires Codex CLI authentication"]),
     "gemini": ("gemini-2.5-pro", 1_000_000, ["analysis", "review"], ["Requires Gemini CLI authentication"]),
     "copilot": ("gpt-4.1", 128_000, ["coding", "patching"], ["Requires Copilot CLI authentication"]),
     "agy": ("Gemini 4 Hydrogen (Low)", 1_000_000, ["review", "analysis"], ["Requires Antigravity CLI"]),
@@ -310,7 +311,11 @@ class AgentGenerator:
         return is_auth_output_healthy(auth_ok, status)
 
     async def _probe_cli(self, container: AgentContainer) -> EndpointCapability:
-        executable = shutil.which(container.provider)
+        executable = (
+            resolve_cli_executable("gemini")
+            if container.provider == "gemini"
+            else shutil.which(container.provider)
+        )
         version = None
         healthy = False
         if executable:
@@ -438,7 +443,7 @@ class AgentGenerator:
     async def _discover_cli_via_command_override(self, pid: str) -> DiscoveryResult:
         """Honor unit-test overrides on `self._command` while producing a DiscoveryResult."""
         now = datetime.now(timezone.utc)
-        executable = shutil.which(pid)
+        executable = resolve_cli_executable(pid) if pid == "gemini" else shutil.which(pid)
         if not executable:
             specs_map = {
                 "claude": _CLAUDE_CURATED_MODELS,
@@ -607,6 +612,12 @@ class AgentGenerator:
 
         avail_llms = [m for m in result.models if m.available and m.is_llm]
         updated_containers: list[AgentContainer] = []
+        policy = (
+            await self.db.get_project_provider_policy("default")
+            if hasattr(self.db, "get_project_provider_policy")
+            else None
+        )
+        paid_ok = bool(policy and policy.paid_consumption_authorized)
 
         if pid == "groq":
             has_key = bool(vault_creds.get("GROQ_API_KEY") or os.environ.get("GROQ_API_KEY", "").strip())
@@ -623,7 +634,7 @@ class AgentGenerator:
                     cost_tier="metered_api",
                     allowed_tools=["read", "search"],
                     strengths=["triage", "routing", "review", "analysis"],
-                    active=True,
+                    active=paid_ok,
                 )
             for c in list(containers_by_id.values()):
                 if infer_service_provider(c) != "groq":
@@ -637,8 +648,11 @@ class AgentGenerator:
                     preferred = match_available_model("groq", "llama-3.3-70b-versatile", avail_llms)
                     c.model = preferred.model_id if preferred else avail_llms[0].model_id
                     changed = True
-                c.active = has_key and result.status in ("configured", "authenticated") and (
-                    bool(avail_llms) or result.discovery_status == "unverified"
+                c.active = (
+                    (paid_ok if c.cost_tier == "metered_api" else True)
+                    and has_key
+                    and result.status in ("configured", "authenticated")
+                    and (bool(avail_llms) or result.discovery_status == "unverified")
                 )
                 if changed:
                     c.version += 1
@@ -689,7 +703,7 @@ class AgentGenerator:
                     cost_tier="metered_api",
                     allowed_tools=["read", "search", "write", "edit"],
                     strengths=["coding", "analysis"],
-                    active=True,
+                    active=paid_ok,
                 )
             for c in list(containers_by_id.values()):
                 if infer_service_provider(c) != "api":
@@ -701,7 +715,11 @@ class AgentGenerator:
                 if avail_llms and match_available_model("api", c.model, avail_llms) is None:
                     c.model = avail_llms[0].model_id
                     changed = True
-                c.active = has_key and result.status in ("configured", "authenticated")
+                c.active = (
+                    (paid_ok if c.cost_tier == "metered_api" else True)
+                    and has_key
+                    and result.status in ("configured", "authenticated")
+                )
                 if changed:
                     c.version += 1
                 updated_containers.append(c)
@@ -766,12 +784,16 @@ class AgentGenerator:
                     cost_tier="metered_api",
                     allowed_tools=["search"],
                     strengths=["web_search", "research", "discovery"],
-                    active=True,
+                    active=paid_ok,
                 )
             for c in list(containers_by_id.values()):
                 if infer_service_provider(c) != "tavily":
                     continue
-                c.active = has_key and result.status == "configured"
+                c.active = (
+                    (paid_ok if c.cost_tier == "metered_api" else True)
+                    and has_key
+                    and result.status == "configured"
+                )
                 updated_containers.append(c)
             if has_key:
                 await self.db.upsert_capability(
@@ -884,8 +906,20 @@ class AgentGenerator:
                     )
                     c.version += 1
                 if (
+                    pid == "codex"
+                    and cli_authed
+                    and c.container_id == "tdd_engineer_codex"
+                    and (
+                        c.model in (None, "default", "auto", "gpt-5-codex")
+                        or match_available_model(pid, c.model, avail_llms) is None
+                    )
+                    and any(m.model_id == DEFAULT_CODEX_MODEL for m in avail_llms)
+                ):
+                    c.model = DEFAULT_CODEX_MODEL
+                    c.version += 1
+                if (
                     cli_authed
-                    and result.discovery_status == "ok"
+                    and (result.discovery_status == "ok" or (pid == "codex" and c.model == DEFAULT_CODEX_MODEL))
                     and avail_llms
                     and c.model
                     and match_available_model(pid, c.model, avail_llms) is None
@@ -1024,6 +1058,9 @@ class AgentGenerator:
             raise ValueError("Seed YAML must contain a containers list")
         seeds = [AgentContainer.model_validate(item) for item in document["containers"]]
         if self.seed_path == DEFAULT_SEED_PATH:
+            for seed in seeds:
+                if seed.provider == "codex":
+                    seed.model = DEFAULT_CODEX_MODEL
             seed_ids = {s.container_id for s in seeds}
             for agy_seed in (
                 AgentContainer(

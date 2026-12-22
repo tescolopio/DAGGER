@@ -64,7 +64,12 @@ def test_api_run_survives_restart_and_human_approval(tmp_path, monkeypatch):
                 await self.db.upsert_container(container)
             await self.db.upsert_container(
                 AgentContainer(
-                    container_id="fake", name="Fake", role="worker", provider="api", model="fake"
+                    container_id="fake",
+                    name="Fake",
+                    role="worker",
+                    provider="api",
+                    model="fake",
+                    allowed_tools=["read", "write"],
                 )
             )
             await self.db.upsert_capability(
@@ -84,7 +89,7 @@ def test_api_run_survives_restart_and_human_approval(tmp_path, monkeypatch):
         generator_factory=Generator,
         container_dir=tmp_path / "definitions",
     )
-    with TestClient(app) as client:
+    with TestClient(app, headers={"X-Dagger-Token": app.state.api_auth_token}) as client:
         response = client.post("/api/tasks", json={"title": "Integration", "auto_start": True})
         assert response.status_code == 201
         task = response.json()
@@ -114,7 +119,7 @@ def test_api_run_survives_restart_and_human_approval(tmp_path, monkeypatch):
         assert any(event["event_type"] == "EDGE_TRAVERSED" and
                    event["target_node"] == "agent:fake" for event in events)
 
-    with TestClient(app) as client:
+    with TestClient(app, headers={"X-Dagger-Token": app.state.api_auth_token}) as client:
         assert client.get(f"/api/runs/{run_id}").json()["next"] == ["human_review_gate"]
         replayed = client.get("/api/graph", params={"run_id": run_id}).json()
         assert any(node["id"].endswith(":agent:fake") for node in replayed["nodes"])
@@ -276,6 +281,14 @@ async def test_read_only_repo_auditor_materializes_pm_approved_artifact_and_inje
         assert all(not path.startswith(".venv/") for path in first_payload["context_files"])
         assert first_payload["target_paths"] == ["reports/repo_audit.md"]
         assert first_payload["allowed_write_paths"] == ["reports/repo_audit.md"]
+
+        assert seen_calls[0][1]["handoff_transcript"] == []
+        handoff, = seen_calls[1][1]["handoff_transcript"]
+        assert handoff["milestone_id"] == "audit"
+        assert handoff["container_id"] == first_container.container_id
+        assert "FINDINGS: all checks clean" in handoff["output"]
+        logs = await db.list_card_logs("run-ro-audit")
+        assert any(log["node_id"] == "handoff_transcript" and "FINDINGS" in log["text"] for log in logs)
 
         # Persisted container still has strictly read-only tools and milestones carry allowed_write_paths.
         persisted_auditor = await db.get_container("fast_auditor_gemini")
@@ -505,3 +518,83 @@ async def test_tiered_container_routing_selects_lightweight_for_audit_and_heavy_
             dod=DefinitionOfDone(acceptance_criteria=["ok"]),
         )
         assert (await orchestrator.select(arch_milestone)).container_id == "architect_claude"
+
+
+async def test_command_only_write_cannot_pin_an_auditor(db, tmp_path):
+    auditor = AgentContainer(
+        name="Audit",
+        role="auditor",
+        provider="gemini",
+        allowed_tools=["read", "search"],
+        active=True,
+    )
+    await db.upsert_container(auditor)
+    task = MilestoneTask(
+        title="Check implementation",
+        required_skills=["review"],
+        assigned_container_id=auditor.container_id,
+        dod=DefinitionOfDone(
+            acceptance_criteria=["implemented"],
+            verification_commands=["test -s implementation.py"],
+        ),
+    )
+    orch = Orchestrator(
+        db,
+        ProviderRegistry(defaults=False),
+        ProjectManager(workspace=tmp_path),
+        worktree_path=tmp_path,
+        bus_path=tmp_path / "bus",
+    )
+    with pytest.raises(RuntimeError, match="write-capable"):
+        await orch.select(task)
+
+
+async def test_handoffs_are_bounded_ordered_and_run_local(db, tmp_path):
+    orch = Orchestrator(
+        db,
+        ProviderRegistry(defaults=False),
+        ProjectManager(workspace=tmp_path),
+        worktree_path=tmp_path,
+        bus_path=tmp_path / "bus",
+    )
+    sources = [
+        MilestoneTask(
+            milestone_id=str(i),
+            title=str(i),
+            status="failed" if i == 1 else "passed",
+            assigned_container_id=f"agent-{i}",
+            output_summary=str(i) * 4000,
+            dod=DefinitionOfDone(acceptance_criteria=["checked"]),
+        )
+        for i in range(7)
+    ]
+    await db.upsert_task(
+        KanbanTask(task_id="card", title="Work", run_id="run", milestones=sources)
+    )
+    state = {
+        "run_id": "run",
+        "kanban_id": "card",
+        "task": {
+            "milestone_id": "consumer",
+            "_dependencies": ["1", "3", "3", "2", "4", "5", "6"],
+        },
+    }
+    items = await orch._handoffs(state)
+    assert [item["container_id"] for item in items] == [
+        "agent-3",
+        "agent-2",
+        "agent-4",
+        "agent-5",
+    ]
+    assert all(len(item["output"]) == 3000 for item in items)
+    assert await orch._handoffs({**state, "run_id": "other"}) == []
+
+
+def test_graph_file_entry_point_reuses_studio_runtime():
+    from runpy import run_path
+    import dagger.graph as workflow
+
+    entry = Path(workflow.__file__).with_suffix("") / "build_graph.py"
+    exports = run_path(str(entry))
+    assert exports["graph"] is workflow.graph
+    assert exports["build_graph"] is workflow.build_graph

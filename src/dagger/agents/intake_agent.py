@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Literal
 
 from dagger.agents.project_manager import _parse_planner_json
 from dagger.schema import IntakeAttachment, IntakeMessage, KanbanTask, ProposedTask, QuestionAnswer
@@ -71,11 +71,24 @@ def normalize_attachments(
             rel = Path(repo_path_raw)
             if rel.is_absolute() or ".." in rel.parts:
                 raise ValueError(f"Invalid repo_path '{repo_path_raw}': path traversal not allowed")
-            resolved = (root / rel).resolve()
+            candidate = root / rel
+            resolved = candidate.resolve()
             try:
-                resolved.relative_to(root)
+                rel_resolved = resolved.relative_to(root)
             except ValueError as exc:
                 raise ValueError(f"Invalid repo_path '{repo_path_raw}': escapes workspace root") from exc
+            if candidate.is_symlink():
+                raise ValueError(f"Invalid repo_path '{repo_path_raw}': symlinks are not allowed")
+            lower_parts = [p.lower() for p in rel_resolved.parts]
+            fname = rel_resolved.name.lower()
+            if (
+                ".dagger" in lower_parts and "credentials.env" in lower_parts
+                or fname == ".env"
+                or fname.startswith(".env.")
+                or fname.endswith(".pem")
+                or fname.endswith(".key")
+            ):
+                raise ValueError(f"Invalid repo_path '{repo_path_raw}': sensitive credential file is blocked")
             if not resolved.exists() or not resolved.is_file():
                 raise ValueError(f"repo_file '{repo_path_raw}' does not exist or is not a file")
             stat_size = resolved.stat().st_size
@@ -128,6 +141,7 @@ class IntakeTurnResult:
     readiness_score: int | None = None
     provider_id: str | None = None
     model: str | None = None
+    assignment_provenance: dict[str, Any] = field(default_factory=dict)
 
 
 class IntakeAgent:
@@ -147,6 +161,8 @@ class IntakeAgent:
         grill_mode: bool = True,
         provider_id: str | None = None,
         model: str | None = None,
+        selection_mode: Literal["AUTOMATIC", "PROVIDER_PREFERENCE", "MANUAL"] | None = None,
+        allow_fallback: bool = False,
         attachments: list[IntakeAttachment] | None = None,
         question_answers: list[QuestionAnswer] | None = None,
     ) -> IntakeTurnResult:
@@ -237,7 +253,15 @@ class IntakeAgent:
             )
         )
 
-        raw = await self.executor(prompt, provider_id=provider_id, model=model)
+        executor_options: dict[str, Any] = {"provider_id": provider_id, "model": model}
+        assignment_provenance: dict[str, Any] = {}
+        if selection_mode is not None:
+            executor_options.update(
+                selection_mode=selection_mode,
+                allow_fallback=allow_fallback,
+                execution_metadata=assignment_provenance,
+            )
+        raw = await self.executor(prompt, **executor_options)
         if isinstance(raw, tuple):
             text, used_provider, used_model = raw[0], raw[1], raw[2]
         else:
@@ -252,6 +276,7 @@ class IntakeAgent:
                 reply=str(text).strip(),
                 provider_id=used_provider,
                 model=used_model,
+                assignment_provenance=assignment_provenance,
             )
 
         proposed: list[ProposedTask] = []
@@ -299,4 +324,5 @@ class IntakeAgent:
             readiness_score=readiness_score,
             provider_id=used_provider,
             model=used_model,
+            assignment_provenance=assignment_provenance,
         )

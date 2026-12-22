@@ -40,3 +40,4 @@ packages = ["src/dagger"]
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
+markers = ["live_provider: explicitly authorized live provider integration test"]

@@ -48,7 +48,7 @@ def codescalpel_enabled() -> bool:
 
 def is_read_only_tools(allowed_tools: Iterable[str]) -> bool:
     tools = {tool.strip().casefold() for tool in allowed_tools if tool.strip()}
-    return bool(tools) and tools.isdisjoint(WRITE_TOOLS)
+    return tools.isdisjoint(WRITE_TOOLS)
 
 
 def default_codescalpel_tools(read_only: bool) -> list[str]:

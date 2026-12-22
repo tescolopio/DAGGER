@@ -73,7 +73,8 @@ Install and authenticate any desired official `claude`, `codex`, `gemini`, and
 these binaries as subprocesses and removes their corresponding metered API key
 environment variables from the child environment. An OpenAI-compatible local
 server can instead be used at `http://127.0.0.1:8080/v1`; explicitly configured
-API containers can also target a cloud API.
+metered API containers require separate paid-consumption authorization and are
+not eligible for project discovery or planning by default.
 
 Optionally set `TAVILY_API_KEY` in the environment to enrich capability
 discovery with recent external information; without it discovery uses local
@@ -110,12 +111,14 @@ project, so add it to that project's `.gitignore`.
 
 ## Security
 
-DAGGER is intended for use on a trusted local machine. Provider agents can
-modify files and execute commands. Verification commands generated in a plan
-run automatically during the audit, **before** the final human approval; they
-are not sandboxed. Only run trusted goals and providers, and review generated
-changes before approval. The API has no built-in authentication; do not bind
-it to a public or untrusted network without adding appropriate access controls.
+DAGGER is intended for a trusted local machine. It provides project-scoped
+local human and agent identities; the first Project Owner must enroll
+interactively. It does not provide external identity, MFA, or enterprise
+administration. Subscription and local providers run with the local user's
+permissions, and verification commands generated in a plan run automatically
+before final human approval; neither is an OS sandbox. Explicitly trust each
+provider for a project, review generated changes, and keep the server bound to
+loopback unless you add and verify stronger access controls.
 
 ## Development
 

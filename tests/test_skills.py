@@ -181,7 +181,7 @@ def test_api_skills_endpoint(tmp_path: Path, monkeypatch):
         checkpoint_path=tmp_path / "cp.sqlite3",
         container_dir=tmp_path / "containers",
     )
-    with TestClient(app) as client:
+    with TestClient(app, headers={"X-Dagger-Token": app.state.api_auth_token}) as client:
         resp = client.get("/api/skills")
         assert resp.status_code == 200
         payload = resp.json()
@@ -203,7 +203,7 @@ def test_api_skills_real_repo_workspace(tmp_path: Path):
         checkpoint_path=tmp_path / "cp.sqlite3",
         container_dir=tmp_path / "containers",
     )
-    with TestClient(app) as client:
+    with TestClient(app, headers={"X-Dagger-Token": app.state.api_auth_token}) as client:
         resp = client.get("/api/skills")
         assert resp.status_code == 200
         payload = resp.json()

@@ -5,6 +5,7 @@ import inspect
 import json
 import os
 import re
+import signal
 import tempfile
 import time
 from pathlib import Path
@@ -23,29 +24,59 @@ from .base import (
     estimate_tokens,
     raise_provider_error,
 )
+from .executables import add_executable_directory, resolve_cli_executable
 
 _METERED_ENV_KEYS = (
     "GROQ_API_KEY",
     "TAVILY_API_KEY",
+    "OPENROUTER_API_KEY",
     "DAGGER_API_KEY",
+    "DAGGER_API_TOKEN",
+    "DAGGER_SESSION_TOKEN",
+    "DAGGER_LOCAL_API_KEY",
     "DAGGER_API_BASE_URL",
     "OPENAI_API_KEY",
     "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_BASE_URL",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
     "GEMINI_API_KEY",
     "GOOGLE_API_KEY",
+    "GOOGLE_GENAI_USE_VERTEXAI",
+    "GITHUB_TOKEN",
+    "GH_TOKEN",
     "COPILOT_GITHUB_TOKEN",
     "COPILOT_PROVIDER_API_KEY",
     "COPILOT_PROVIDER_BEARER_TOKEN",
     "COPILOT_PROVIDER_BASE_URL",
 )
 
+
+def _configure_cli_executable(args: list[str], env: dict[str, str], provider: str) -> None:
+    executable = resolve_cli_executable(provider)
+    configured = f"DAGGER_{provider.upper()}_EXECUTABLE" in env
+    if executable:
+        add_executable_directory(env, executable)
+        if configured or provider == "gemini":
+            args[0] = executable
+    elif configured:
+        raise ProviderError(f"Configured {provider} executable is invalid")
+    elif provider == "gemini":
+        raise ProviderError("Compatible Gemini CLI executable not found")
+
+
 _CLI_RATE_LIMIT_PATTERNS = (
     "hit a rate limit",
     "rate limit",
-    "429",
     "try again in",
     "quota exceeded",
     "usage limit",
+)
+_RATE_LIMIT_429_RE = re.compile(
+    r"(?:^|\s|status(?:\s*code)?[:=\s]+|http[/\s\d.]*)429(?:\s|$|:|,)",
+    re.IGNORECASE,
 )
 _RETRY_AFTER_RE = re.compile(
     r"(?:try again in|retry after|wait)\s+([^\n.,;]+)",
@@ -60,16 +91,72 @@ def _extract_retry_after_text(combined: str) -> str | None:
     return None
 
 
-def _raise_if_rate_limited(provider: str, text: str, error: str) -> None:
+def _raise_if_rate_limited(provider: str, text: str, error: str, *, returncode: int = 1) -> None:
+    stripped_text = text.strip()
+    is_empty_or_empty_json = not stripped_text or stripped_text == "{}"
+    if returncode == 0 and not is_empty_or_empty_json:
+        return
     combined = f"{text}\n{error}".strip()
     lowered = combined.lower()
-    if any(pattern in lowered for pattern in _CLI_RATE_LIMIT_PATTERNS) or any(
-        marker in lowered for marker in _RATE_MARKERS
+    if (
+        any(pattern in lowered for pattern in _CLI_RATE_LIMIT_PATTERNS)
+        or _RATE_LIMIT_429_RE.search(combined) is not None
+        or any(marker in lowered for marker in _RATE_MARKERS if marker != "429")
     ):
         err = ProviderRateLimitError(f"{provider} reported a rate limit: {error or text}")
         err.provider = provider
         err.retry_after_text = _extract_retry_after_text(combined)
         raise err
+
+
+def _kill_process_group(process: Any) -> None:
+    """Terminate the subprocess and its POSIX process group if possible."""
+    pid = getattr(process, "pid", None)
+    if os.name == "posix" and isinstance(pid, int) and pid > 0:
+        try:
+            os.killpg(pid, signal.SIGKILL)
+            return
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+    try:
+        process.kill()
+    except ProcessLookupError:
+        pass
+
+
+def _extract_usage_tokens(text: str) -> tuple[int | None, int | None]:
+    """Extract observed (input_tokens, output_tokens) from CLI JSON output if present."""
+    try:
+        data = json.loads(text)
+    except (json.JSONDecodeError, TypeError):
+        return None, None
+    if not isinstance(data, dict):
+        return None, None
+    usage = data.get("usage")
+    if isinstance(usage, dict):
+        in_tok = usage.get("input_tokens") if isinstance(usage.get("input_tokens"), int) else usage.get("prompt_tokens")
+        out_tok = usage.get("output_tokens") if isinstance(usage.get("output_tokens"), int) else usage.get("completion_tokens")
+        if isinstance(in_tok, int) or isinstance(out_tok, int):
+            return (in_tok if isinstance(in_tok, int) else None), (out_tok if isinstance(out_tok, int) else None)
+    stats = data.get("stats")
+    if isinstance(stats, dict):
+        models = stats.get("models")
+        if isinstance(models, dict):
+            total_in = 0
+            total_out = 0
+            found = False
+            for m in models.values():
+                if isinstance(m, dict) and isinstance(m.get("tokens"), dict):
+                    toks = m["tokens"]
+                    if isinstance(toks.get("prompt"), int):
+                        total_in += toks["prompt"]
+                        found = True
+                    if isinstance(toks.get("candidates"), int):
+                        total_out += toks["candidates"]
+                        found = True
+            if found:
+                return total_in, total_out
+    return None, None
 
 
 def _accepts_mcp_tools(method) -> bool:
@@ -94,6 +181,11 @@ class _CliRunner(BaseProvider):
         self, container, prompt: str, output: Path | None, mcp_tools: list[str] | None = None
     ) -> list[str]:
         raise NotImplementedError
+
+    @staticmethod
+    def model_args(container) -> list[str]:
+        model = (container.model or "").strip()
+        return ["--model", model] if model.lower() not in {"", "default", "auto"} else []
 
     @staticmethod
     def scoped_mcp(container, mcp_tools: list[str] | None) -> tuple[list[str], bool]:
@@ -129,7 +221,10 @@ class _CliRunner(BaseProvider):
                     else:  # subclasses written before per-run MCP scoping
                         args = self.arguments(container, prompt, output)
                     env = os.environ.copy()
+                    _configure_cli_executable(args, env, self.executable)
                     for key in _METERED_ENV_KEYS:
+                        if self.executable == "copilot" and container.use_token_auth and key in ("GITHUB_TOKEN", "GH_TOKEN"):
+                            continue
                         env.pop(key, None)
                     if not (self.executable == "copilot" and container.use_token_auth):
                         for key in self.stripped_env:
@@ -142,6 +237,7 @@ class _CliRunner(BaseProvider):
                             stderr=asyncio.subprocess.PIPE,
                             env=env,
                             cwd=str(task.worktree_path) if getattr(task, "worktree_path", None) else None,
+                            start_new_session=(os.name == "posix"),
                         )
                     except OSError as exc:
                         raise ProviderError(f"Could not start {self.executable}: {exc}") from exc
@@ -202,17 +298,19 @@ class _CliRunner(BaseProvider):
                             stdout, stderr = await asyncio.wait_for(_run_and_drain(), self.timeout)
                     except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
                         if process.returncode is None:
-                            try:
-                                process.kill()
-                            except ProcessLookupError:
-                                pass
+                            _kill_process_group(process)
                         await process.wait()
                         if isinstance(exc, asyncio.CancelledError):
                             raise
                         raise ProviderError(f"{self.executable} timed out after {self.timeout:g}s") from exc
                     text = stdout.decode(errors="replace").strip()
                     error = stderr.decode(errors="replace").strip()
-                    _raise_if_rate_limited(self.executable, text, error)
+                    _raise_if_rate_limited(
+                        self.executable,
+                        text,
+                        error,
+                        returncode=process.returncode if process.returncode is not None else 1,
+                    )
                     if process.returncode:
                         raise_provider_error(f"{self.executable} exited with status {process.returncode}: {error or text}")
                     result_text = self.parse(text, output)
@@ -223,8 +321,9 @@ class _CliRunner(BaseProvider):
                         output.unlink(missing_ok=True)
         finally:
             duration_ms = max(0, int((time.monotonic() - started) * 1000))
-            in_tok = estimate_tokens(prompt)
-            out_tok = estimate_tokens(result_text)
+            obs_in, obs_out = _extract_usage_tokens(text) if "text" in locals() else (None, None)
+            in_tok = obs_in if obs_in is not None else estimate_tokens(prompt)
+            out_tok = obs_out if obs_out is not None else estimate_tokens(result_text)
             cost_tier = ctx.get("cost_tier") or getattr(container, "cost_tier", "flat_subscription")
             await self._emit_usage(
                 UsageEvent(
@@ -279,7 +378,7 @@ class ClaudeCliRunner(_CliRunner):
             args += ["--disallowedTools", ",".join(denied)]
         else:
             args += ["--permission-mode", "acceptEdits"]
-        return args
+        return args + self.model_args(container)
 
     def parse(self, stdout, output):
         return _json_result(stdout, "result")
@@ -292,10 +391,12 @@ class CodexCliRunner(_CliRunner):
     def arguments(self, container, prompt, output, mcp_tools=None):
         suffixes, read_only = self.scoped_mcp(container, mcp_tools)
         args = ["codex", "exec", "--sandbox", "read-only" if read_only else "workspace-write"]
+        if read_only:
+            args += ["-c", 'approval_policy="never"']
         if suffixes:
-            # Unverified locally (codex not installed): relies on `-c mcp_servers.<name>.enabled_tools`.
             args += mcp.codex_config_overrides(suffixes)
-        return args + ["--output-last-message", str(output), prompt]
+        args += ["--output-last-message", str(output), "--skip-git-repo-check", "--color", "never"]
+        return args + self.model_args(container) + ["--", prompt]
 
     def parse(self, stdout, output):
         try:
@@ -307,7 +408,7 @@ class CodexCliRunner(_CliRunner):
 
 class GeminiCliRunner(_CliRunner):
     executable = "gemini"
-    stripped_env = ("GEMINI_API_KEY", "GOOGLE_API_KEY")
+    stripped_env = ("GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENAI_USE_VERTEXAI")
 
     def arguments(self, container, prompt, output, mcp_tools=None):
         args = ["gemini", "-p", prompt, "--output-format", "json"]
@@ -320,7 +421,7 @@ class GeminiCliRunner(_CliRunner):
             args += ["-e", extension, "--allowed-mcp-server-names", mcp.CODESCALPEL_SERVER_NAME]
         if read_only:
             args += ["--approval-mode", "plan"]
-        return args
+        return args + self.model_args(container)
 
     def parse(self, stdout, output):
         return _json_result(stdout, "response")
@@ -344,10 +445,7 @@ class CopilotCliRunner(_CliRunner):
             # Deny rules take precedence over allow rules in Copilot.
             for denied in ("write", "shell", *(f"{server}({s})" for s in mcp.mutating_suffixes())):
                 args += ["--deny-tool", denied]
-        model = (container.model or "").strip()
-        if model and model.lower() not in {"default", "auto"}:
-            args += ["--model", model]
-        return args
+        return args + self.model_args(container)
 
 
 def parse_swarm_line(line: str) -> dict[str, Any]:
@@ -369,6 +467,8 @@ class AgyCliRunner(_CliRunner):
 
     executable = "agy"
     stripped_env = ("GEMINI_API_KEY", "GOOGLE_API_KEY")
+    # The installed binary may advertise slugs newer than the bundled alias table.
+    live_model_ids: frozenset[str] = frozenset()
 
     # Exact (slug, display_label) catalog returned by `agy models` (v1.5.18).
     # Every model bakes its reasoning tier into the model ID itself; passing
@@ -513,6 +613,8 @@ class AgyCliRunner(_CliRunner):
 
         # Exact display label or slug match when no overriding effort was requested.
         if raw_model and explicit_tier is None:
+            if raw_model in cls.live_model_ids:
+                return raw_model
             lowered_raw = raw_model.lower()
             if lowered_raw in cls._LABEL_TO_SLUG:
                 return cls._LABEL_TO_SLUG[lowered_raw]
@@ -598,13 +700,15 @@ class AgyCliRunner(_CliRunner):
                 "Do NOT use /swarm, do NOT spawn sub-agents or background workers, and do NOT return early "
                 "with 'Waiting for the swarm to complete' or 'Waiting for verification to complete'."
             )
-            effective_prompt = f"{prompt}\n\n{ro_directive}"
+            effective_prompt = f"{ro_directive}\n\n{prompt}\n\n{ro_directive}"
         model_id = self.normalize_model(container.model)
         args = ["agy", "-p", effective_prompt, "--model", model_id, "--disable-slash-commands"]
         # agy has no per-run MCP or per-tool flags: Code Scalpel comes from the user-level
         # `agy mcp add codescalpel ...` registration.
         if not read_only:
             args += ["--dangerously-skip-permissions"]
+        else:
+            args += ["--mode", "plan"]
         return args
 
     def parse(self, stdout, output):
@@ -622,12 +726,9 @@ class AgyCliRunner(_CliRunner):
         ):
             prompt = f"Allowed write paths: {list(task.allowed_write_paths)}\n\n{prompt}"
         args = self.arguments(container, prompt, None)
-        stripped = set(self.stripped_env) | {
-            "GROQ_API_KEY", "TAVILY_API_KEY", "DAGGER_API_KEY", "DAGGER_API_BASE_URL",
-            "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY",
-            "GITHUB_TOKEN", "GH_TOKEN",
-        }
+        stripped = set(self.stripped_env) | set(_METERED_ENV_KEYS)
         env = {k: v for k, v in os.environ.items() if k not in stripped}
+        _configure_cli_executable(args, env, self.executable)
         started = time.monotonic()
         lines: list[str] = []
         stalled = False
@@ -644,6 +745,7 @@ class AgyCliRunner(_CliRunner):
                     stderr=asyncio.subprocess.PIPE,
                     cwd=str(task.worktree_path) if getattr(task, "worktree_path", None) else None,
                     env=env,
+                    start_new_session=(os.name == "posix"),
                 )
                 assert process.stdout is not None
                 hook = card_log_hook.get()
@@ -741,13 +843,13 @@ class AgyCliRunner(_CliRunner):
 
                     stderr_bytes, rc = await asyncio.wait_for(_stream(), timeout=self.timeout)
                 except (asyncio.TimeoutError, asyncio.CancelledError):
-                    process.kill()
+                    _kill_process_group(process)
                     await process.wait()
                     raise
             if stalled:
                 raise ProviderError("agy inner swarm stalled")
             err = stderr_bytes.decode("utf-8", errors="replace").strip()
-            _raise_if_rate_limited(self.executable, "\n".join(lines), err)
+            _raise_if_rate_limited(self.executable, "\n".join(lines), err, returncode=rc)
             if rc != 0:
                 raise ProviderError(f"agy exited with status {rc}: {err}")
             output_text = self.parse("\n".join(lines), None)

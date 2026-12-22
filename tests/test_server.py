@@ -1,3 +1,4 @@
+import asyncio
 import shutil
 import time
 from pathlib import Path
@@ -11,8 +12,23 @@ from typer.testing import CliRunner
 from dagger import cli, server
 
 
+def _enroll_and_sign_in_owner(http):
+    asyncio.run(
+        http.app.state.identity_store.enroll_first_owner(
+            "owner", "Test Owner", "a sufficiently long passphrase"
+        )
+    )
+    response = http.post(
+        "/api/auth/login",
+        json={"username": "owner", "password": "a sufficiently long passphrase"},
+        headers={"Origin": "http://testserver"},
+    )
+    assert response.status_code == 200, response.text
+
+
 @pytest.fixture
 def client(monkeypatch):
+    monkeypatch.delenv("DAGGER_DEPLOYMENT_PROFILE", raising=False)
     directory = Path(".dagger-server-tests") / uuid4().hex
     directory.mkdir(parents=True)
 
@@ -59,7 +75,7 @@ def client(monkeypatch):
         container_dir=directory / "containers",
     )
     try:
-        with TestClient(app) as http:
+        with TestClient(app, headers={"X-Dagger-Token": app.state.api_auth_token}) as http:
             yield http
         assert app.state.generator.started
         assert app.state.generator.stopped
@@ -80,6 +96,58 @@ def test_health_catalog_and_task_validation(client):
     assert client.get("/api/tasks").json()[0]["task_id"] == task["task_id"]
     assert client.patch(f"/api/tasks/{task['task_id']}", json={"status": "bogus"}).status_code == 422
     assert client.patch("/api/tasks/missing", json={"status": "Running"}).status_code == 404
+
+
+def test_project_api_requires_scoped_identity_and_agent_cannot_approve(client):
+    assert client.get("/api/deployment/profile").json() == {
+        "profile": "PERSONAL_LOCAL",
+        "paid_consumption_authorized_by_default": False,
+    }
+    assert client.get("/api/projects").status_code == 403
+    _enroll_and_sign_in_owner(client)
+    created = client.post(
+        "/api/projects",
+        json={"name": "Scoped Test Project", "setup_mode": "manual_planning", "ai_mode": "MANUAL"},
+    )
+    assert created.status_code == 201, created.text
+    assert created.json()["project"]["deployment_profile"] == "PERSONAL_LOCAL"
+    project_id = created.json()["project"]["project_id"]
+    assert client.get(f"/api/projects/{project_id}").status_code == 200
+    assert client.get("/api/projects").json()[0]["project_id"] == project_id
+    policy_update = client.put(
+        f"/api/projects/{project_id}/assurance-policy",
+        json={"required_reviewer_independence": "IR-3"},
+    )
+    assert policy_update.status_code == 200
+    assert policy_update.json()["required_reviewer_independence"] == "IR-3"
+
+    issued = client.post(
+        f"/api/projects/{project_id}/agents",
+        json={"display_name": "Review Agent", "role": "assurance_reviewer"},
+    )
+    assert issued.status_code == 201, issued.text
+    credential = issued.json()["credential"]
+
+    client.cookies.delete("dagger_identity")
+    headers = {"Authorization": f"Bearer {credential}"}
+    assert client.get(f"/api/projects/{project_id}", headers=headers).status_code == 200
+    assert client.get("/api/projects/not-a-member", headers=headers).status_code == 403
+    policy_update = client.put(
+        f"/api/projects/{project_id}/assurance-policy",
+        json={"required_reviewer_independence": "IR-1"},
+        headers=headers,
+    )
+    assert policy_update.status_code == 403
+    provider_policy = client.put(
+        f"/api/dynamic/policies/project/{project_id}",
+        json={"allowed_providers": ["codex"], "execution_trust_confirmed": True},
+        headers=headers,
+    )
+    assert provider_policy.status_code == 403
+    approval = client.post(
+        f"/api/projects/{project_id}/plans/not-a-plan/approve", headers=headers
+    )
+    assert approval.status_code == 403
 
 
 def test_graph_websocket_and_running_transition(client):
@@ -118,6 +186,10 @@ def test_websocket_streams_graph_events(client):
     with client.websocket_connect("/ws/graph") as websocket:
         task = client.post("/api/tasks", json={"title": "Stream", "auto_start": True}).json()
         event = websocket.receive_json()
+        for _ in range(10):
+            if event.get("event_type") == "NODE_SPAWNED":
+                break
+            event = websocket.receive_json()
         assert event["event_type"] == "NODE_SPAWNED"
         assert event["run_id"] == task["run_id"]
 
@@ -127,7 +199,11 @@ def test_websocket_origin_policy(client):
         with client.websocket_connect("/ws/graph", headers={"origin": "https://evil.example"}):
             pass
     assert error.value.code == 1008
-    with client.websocket_connect("/ws", headers={"origin": "http://localhost:5173"}) as websocket:
+    with pytest.raises(WebSocketDisconnect) as error:
+        with client.websocket_connect("/ws/graph", headers={"origin": "http://localhost:5173"}):
+            pass
+    assert error.value.code == 1008
+    with client.websocket_connect("/ws", headers={"origin": "http://testserver"}) as websocket:
         assert websocket.receive_json() == {"nodes": [], "edges": []}
 
 
@@ -308,7 +384,7 @@ def test_pm_execute_skips_swarm_enforces_read_only_sets_worktree_and_falls_back(
         container_dir=tmp_path / "containers",
         project=project_dir,
     )
-    with TestClient(app) as http:
+    with TestClient(app, headers={"X-Dagger-Token": app.state.api_auth_token}) as http:
         resp = http.post("/api/tasks", json={"title": "Assess CS Guru", "auto_start": True})
         assert resp.status_code == 201
         task_id = resp.json()["task_id"]
@@ -318,6 +394,8 @@ def test_pm_execute_skips_swarm_enforces_read_only_sets_worktree_and_falls_back(
                 break
             time.sleep(0.05)
         assert board[0]["status"] == "Review"
+
+        assert board[0]["task_id"] == task_id
 
         # Swarm was never called; architect_claude failed over cleanly to repo_auditor_agy;
         # both PM invocations ran read-only with worktree_path == project_dir.
@@ -389,7 +467,7 @@ def test_pm_execute_all_candidates_fail_surfaces_error_in_card_logs(tmp_path, mo
         container_dir=tmp_path / "containers",
         project=project_dir,
     )
-    with TestClient(app) as http:
+    with TestClient(app, headers={"X-Dagger-Token": app.state.api_auth_token}) as http:
         resp = http.post("/api/tasks", json={"title": "Doomed plan", "auto_start": True})
         assert resp.status_code == 201
         task_id = resp.json()["task_id"]
@@ -472,6 +550,14 @@ def test_providers_status_all_9_models_and_refresh_endpoint(tmp_path, monkeypatc
                 models=groq_models,
                 discovery_status="ok",
             )
+            self.last_discovery["claude"] = DiscoveryResult(
+                provider_id="claude",
+                status="unauthenticated",
+                detail="Claude CLI is not authenticated",
+                models=[],
+                discovery_status="unverified",
+                version="2.1.326",
+            )
             return []
 
         async def refresh_provider(self, provider_id: str) -> DiscoveryResult:
@@ -504,14 +590,17 @@ def test_providers_status_all_9_models_and_refresh_endpoint(tmp_path, monkeypatc
         async def aclose(self):
             pass
 
-    monkeypatch.setattr("shutil.which", lambda _cmd: None)
+    monkeypatch.setattr(
+        "dagger.server.resolve_cli_executable",
+        lambda provider: "/usr/bin/claude" if provider == "claude" else None,
+    )
     app = server.create_app(
         tmp_path / "dagger.sqlite3",
         tmp_path / "checkpoints.sqlite3",
         generator_factory=StubGenerator,
         container_dir=tmp_path / "containers",
     )
-    with TestClient(app) as http:
+    with TestClient(app, headers={"X-Dagger-Token": app.state.api_auth_token}) as http:
         resp = http.get("/api/providers/status")
         assert resp.status_code == 200
         providers = resp.json()["providers"]
@@ -527,6 +616,7 @@ def test_providers_status_all_9_models_and_refresh_endpoint(tmp_path, monkeypatc
             "local",
         ]
         by_id = {p["provider_id"]: p for p in providers}
+        assert by_id["claude"]["cli_version"] == "2.1.326"
 
         # Verify first-class api and local metadata
         assert by_id["api"]["supports_base_url"] is True
@@ -613,7 +703,8 @@ def test_copilot_login_command_env_isolation_and_agy_gemini_login_flows(tmp_path
         generator_factory=StubGenerator,
         container_dir=tmp_path / "containers",
     )
-    with TestClient(app) as http:
+    with TestClient(app, headers={"X-Dagger-Token": app.state.api_auth_token}) as http:
+        _enroll_and_sign_in_owner(http)
         # 1. Copilot uses ["copilot", "login"] (NOT "copilot auth login") and strips metered + COPILOT_* env vars
         monkeypatch.setenv("GROQ_API_KEY", "gsk_secret")
         monkeypatch.setenv("COPILOT_GITHUB_TOKEN", "ghu_secret")
@@ -666,6 +757,7 @@ def test_copilot_login_command_env_isolation_and_agy_gemini_login_flows(tmp_path
 
         # 3. agy present & authenticated -> status="authenticated", requires_callback=False, available_models
         monkeypatch.setattr("shutil.which", lambda cmd: f"/usr/bin/{cmd}" if cmd in ("agy", "gemini") else None)
+        monkeypatch.setattr("dagger.server.resolve_cli_executable", lambda provider: "/usr/bin/gemini")
         agy_model = AvailableModel(
             provider_id="agy",
             model_id="gemini-4-neon-high",
@@ -822,7 +914,8 @@ def test_credentials_for_local_and_api_clearing_base_url_and_downshift_400(tmp_p
         generator_factory=StubGenerator,
         container_dir=tmp_path / "containers",
     )
-    with TestClient(app) as http:
+    with TestClient(app, headers={"X-Dagger-Token": app.state.api_auth_token}) as http:
+        _enroll_and_sign_in_owner(http)
         # 1. Local provider: keyless + base_url succeeds and discovers models
         local_resp = http.post(
             "/api/providers/credentials",
@@ -917,6 +1010,7 @@ async def test_orchestrator_surfaces_human_questions_on_review_and_failure(tmp_p
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             clar_resp = await client.post(
                 "/api/tasks/t-review/clarify",
+                headers={"X-Dagger-Token": app.state.api_auth_token},
                 json={
                     "question_answers": [
                         {
@@ -939,7 +1033,11 @@ async def test_orchestrator_surfaces_human_questions_on_review_and_failure(tmp_p
                 status="Failed",
             )
             await app.state.db.upsert_task(task_no_q)
-            resp_409 = await client.post("/api/tasks/t-failed-no-q/clarify", json={"answer": "Retry"})
+            resp_409 = await client.post(
+                "/api/tasks/t-failed-no-q/clarify",
+                headers={"X-Dagger-Token": app.state.api_auth_token},
+                json={"answer": "Retry"},
+            )
             assert resp_409.status_code == 409
 
 
@@ -1108,7 +1206,7 @@ def test_backlog_review_pm_triage_full_auto_resolution_and_promotion(tmp_path: P
         container_dir=tmp_path / "containers",
         project=tmp_path,
     )
-    with TestClient(app) as client:
+    with TestClient(app, headers={"X-Dagger-Token": app.state.api_auth_token}) as client:
         app.state.orchestrator = _FakeOrch(runner)
         client.portal.call(
             app.state.db.upsert_capability,
@@ -1246,7 +1344,7 @@ def test_backlog_review_pm_triage_partial_resolution_escalates_remaining_only(tm
         container_dir=tmp_path / "containers",
         project=tmp_path,
     )
-    with TestClient(app) as client:
+    with TestClient(app, headers={"X-Dagger-Token": app.state.api_auth_token}) as client:
         app.state.orchestrator = _FakeOrch(runner)
         client.portal.call(
             app.state.db.upsert_capability,
@@ -1396,7 +1494,7 @@ def test_backlog_review_pm_triage_preserves_followup_questions_from_rerun(tmp_pa
         container_dir=tmp_path / "containers",
         project=tmp_path,
     )
-    with TestClient(app) as client:
+    with TestClient(app, headers={"X-Dagger-Token": app.state.api_auth_token}) as client:
         app.state.orchestrator = _FakeOrch(runner)
         client.portal.call(
             app.state.db.upsert_capability,
@@ -1602,3 +1700,34 @@ def test_bulk_toggle_containers_filters_and_preserves_readonly(client):
     assert claude_ro["active"] is True
     assert claude_ro["role"] == "auditor"
     assert claude_ro["allowed_tools"] == ["read", "search"]
+
+
+def test_discovery_and_role_api(client, monkeypatch):
+    from dagger.providers.discovery import DiscoveryResult
+    from dagger.schema import AvailableModel
+
+    async def refresh(pid):
+        model = AvailableModel(provider_id=pid, model_id="test-live", display_name="Test")
+        await client.app.state.db.replace_provider_models(pid, [model])
+        return DiscoveryResult(provider_id=pid, status="authenticated", models=[model])
+
+    monkeypatch.setattr(client.app.state.generator, "refresh_provider", refresh, raising=False)
+    assert client.post("/api/providers/bad/discover").status_code == 400
+    assert client.post("/api/providers/claude/discover").json()["available_models"][0]["model_id"] == "test-live"
+    roles = client.get("/api/roles").json()["roles"]
+    assert all(r["provider_id"] == "codex" and r["model_id"] == "gpt-6.3-astra" for r in roles)
+    route = {"provider_id": "claude", "model_id": "test-live"}
+    assert client.put("/api/roles/unknown", json=route).status_code == 400
+    assert client.put("/api/roles/planner", json={**route, "provider_id": "codex"}).status_code == 400
+    assert client.put("/api/roles/planner", json=route).json() == {"role": "planner", **route}
+    assert {"role": "planner", **route} in client.get("/api/roles").json()["roles"]
+
+
+def test_registry_page_serves_browser_module(client):
+    page = client.get("/registry")
+    assert page.status_code == 200
+    assert '<script type="module" src="/registry.js">' in page.text
+    module = client.get("/registry.js")
+    assert module.headers["content-type"].startswith("text/javascript")
+    assert "/api/roles/" in module.text
+    assert "/discover" in module.text

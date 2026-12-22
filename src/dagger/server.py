@@ -3,32 +3,43 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import logging
 import os
 import re
+import secrets
 import shutil
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
+from functools import partial
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
-from urllib.parse import urlsplit
+from typing import Any, Literal
+from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
 import anyio
 import httpx
 import yaml
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from starlette.requests import HTTPConnection
+from starlette.types import Receive, Scope, Send
 from fastapi.staticfiles import StaticFiles
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from pydantic import BaseModel, Field, ValidationError
 from watchfiles import awatch
 
+from .server_project import create_project_router
+from .identity import LocalIdentityStore, Principal
 from dagger import paths
+from dagger.dynamic.governance import redact_secrets
+from dagger.workspaces import Workspace, WorkspaceStore
 from dagger.agents.backlog_agent import BacklogAgent
 from dagger.agents.generator import AgentGenerator
 from dagger.agents.intake_agent import IntakeAgent, normalize_attachments
-from dagger.agents.orchestrator import Orchestrator
+from dagger.agents.orchestrator import Orchestrator as BaseOrchestrator
 from dagger.agents.project_manager import ProjectManager
 from dagger.bus import EventBus
 from dagger.db import DatabaseManager
@@ -47,6 +58,20 @@ from dagger.schema import (
 )
 from dagger.providers import ProviderError, ProviderRegistry
 from dagger.providers.cli_runners import AgyCliRunner
+from dagger.project_ai import (
+    ProjectAIExecution,
+    ProjectAIProviderError,
+    ProjectAIProviderResult,
+    execute_project_ai as execute_project_ai_operation,
+)
+from dagger.semantic_reviewer import (
+    ProvisionalReviewExecution,
+    execute_semantic_review as execute_semantic_review_operation,
+)
+from dagger.semantic_correction import (
+    execute_semantic_correction as execute_semantic_correction_operation,
+)
+from dagger.semantic_review_workflow import execute_authoritative_review
 from dagger.providers.discovery import (
     CLI_PROBE_STRIPPED_ENV,
     SERVICE_PROVIDER_BY_ID,
@@ -56,6 +81,7 @@ from dagger.providers.discovery import (
     has_copilot_local_auth,
     has_gemini_subscription_auth,
 )
+from dagger.providers.executables import resolve_cli_executable
 from dagger.vault import get_base_url, get_vault_credential, save_provider_credentials
 
 logger = logging.getLogger(__name__)
@@ -65,15 +91,43 @@ class LoginCompleteRequest(BaseModel):
     input: str = ""
 
 
+class HumanLoginRequest(BaseModel):
+    username: str = Field(min_length=2, max_length=64)
+    password: str = Field(min_length=1, max_length=1024)
+
+
+class AgentCredentialRequest(BaseModel):
+    display_name: str = Field(min_length=1, max_length=120)
+    role: str
+
+
+class MemberInvitationRequest(BaseModel):
+    username: str = Field(min_length=2, max_length=64)
+    display_name: str = Field(min_length=1, max_length=120)
+    role: str
+
+
+class AcceptInvitationRequest(BaseModel):
+    invitation: str = Field(min_length=20, max_length=256)
+    password: str = Field(min_length=14, max_length=1024)
+
+
+class AssurancePolicyRequest(BaseModel):
+    required_reviewer_independence: Literal["IR-0", "IR-1", "IR-2", "IR-3", "IR-4", "IR-5"]
+
+
 def _trusted_websocket_origin(websocket: WebSocket) -> bool:
     origin = websocket.headers.get("origin")
     if not origin:
         return True
     try:
         parsed = urlsplit(origin)
+        expected_scheme = "https" if websocket.url.scheme == "wss" else "http"
+        host = websocket.headers.get("host", "").strip().lower()
         return (
-            parsed.scheme in {"http", "https"}
-            and parsed.hostname in {"localhost", "127.0.0.1", "::1"}
+            parsed.scheme == expected_scheme
+            and parsed.netloc.lower() == host
+            and _is_loopback_host(host)
             and parsed.username is None
             and parsed.password is None
             and parsed.path in {"", "/"}
@@ -98,6 +152,11 @@ class CredentialsRequest(BaseModel):
     provider: str
     api_key: str = ""
     base_url: str | None = None
+
+
+class RoleRequest(BaseModel):
+    provider_id: str
+    model_id: str
 
 
 class DownshiftRequest(BaseModel):
@@ -283,10 +342,170 @@ def _select_pm_containers(
     return [container for _, container in eligible]
 
 
+def _persist_api_token(data_path: Path | None, token: str) -> None:
+    if data_path is not None:
+        data_path.mkdir(parents=True, exist_ok=True)
+        token_file = data_path / "session.token"
+        token_file.write_text(token, encoding="utf-8")
+        os.chmod(token_file, 0o600)
+
+
+def _verify_api_token(request: HTTPConnection, expected_token: str | None) -> bool:
+    if not expected_token:
+        return True
+    provided = None
+    auth_header = request.headers.get("authorization", "")
+    if auth_header.lower().startswith("bearer "):
+        provided = auth_header[7:].strip()
+    if not provided:
+        provided = request.headers.get("x-dagger-token", "").strip() or None
+    if not provided:
+        provided = request.cookies.get("dagger_session", "").strip() or None
+    return bool(provided and hmac.compare_digest(provided, expected_token))
+
+
+def _install_exception_handlers(app: FastAPI) -> None:
+    @app.exception_handler(HTTPException)
+    async def _http_exception_handler(_request: Request, exc: HTTPException):
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"detail": redact_secrets(exc.detail)},
+            headers=exc.headers,
+        )
+
+    @app.exception_handler(RequestValidationError)
+    async def _validation_exception_handler(_request: Request, exc: RequestValidationError):
+        return JSONResponse(
+            status_code=422,
+            content={"detail": redact_secrets(exc.errors())},
+        )
+
+    @app.exception_handler(Exception)
+    async def _unhandled_exception_handler(_request: Request, _exc: Exception):
+        logger.exception("Unhandled server error")
+        return JSONResponse(
+            status_code=500,
+            content={"detail": "Internal server error"},
+        )
+
+
+class Orchestrator(BaseOrchestrator):
+    """Apply worker preferences at dispatch without changing the stored tool policy."""
+
+    async def _run_provider(self, container, envelope, **kwargs):
+        if _is_non_llm_container(container, []):
+            return await super()._run_provider(container, envelope, **kwargs)
+        envelope_id = (
+            getattr(envelope, "task_id", None)
+            or getattr(envelope, "envelope_id", None)
+            or getattr(envelope, "id", None)
+            or getattr(envelope, "milestone_id", None)
+        )
+        if kwargs.get("dynamic_assigned") or (
+            envelope_id is not None
+            and envelope_id in getattr(self, "_dynamic_assigned_envelopes", set())
+        ):
+            return await super()._run_provider(container, envelope, **kwargs)
+        read_only = {t.lower() for t in container.allowed_tools} <= {"read", "search"}
+        route = await self.db.resolve_role("auditor" if read_only else "worker")
+        if route:
+            provider, model = route
+            for target in await self.db.list_containers():
+                if (target.active and not _is_swarm_container(target)
+                        and _infer_service_provider(target) == provider):
+                    container = container.model_copy(update={
+                        "provider": target.provider,
+                        "cost_tier": target.cost_tier,
+                        "base_url": target.base_url,
+                        "use_token_auth": target.use_token_auth,
+                        "model": model,
+                    })
+                    break
+        elif _is_swarm_container(container):
+            return await super()._run_provider(container, envelope, **kwargs)
+        return await super()._run_provider(container, envelope, **kwargs)
+
+
 class TaskClarifyRequest(BaseModel):
     answer: str | None = None
     question_answers: list[QuestionAnswer] = Field(default_factory=list)
     note: str | None = None
+
+
+_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]", "testserver", "test"}
+
+
+def _is_loopback_host(host_header: str) -> bool:
+    raw = host_header.strip().lower()
+    if not raw:
+        return False
+    if raw.startswith("["):
+        host = raw.split("]", 1)[0] + "]"
+    else:
+        host = raw.split(":", 1)[0]
+    return host in _LOOPBACK_HOSTS
+
+
+def _is_loopback_origin(url_value: str) -> bool:
+    try:
+        parsed = urlsplit(url_value.strip())
+        hostname = (parsed.hostname or "").lower()
+        return hostname in {"127.0.0.1", "localhost", "::1"}
+    except ValueError:
+        return False
+
+
+def _project_ai_unmetered_container(container: AgentContainer, provider_id: str) -> bool:
+    if provider_id in {"claude", "codex", "gemini", "copilot", "agy"}:
+        return (
+            container.provider == provider_id
+            and container.cost_tier == "flat_subscription"
+            and not container.use_token_auth
+        )
+    if provider_id in {"local", "ollama", "lmstudio"}:
+        if (
+            container.provider not in {"api", "local", "ollama", "lmstudio"}
+            or container.cost_tier != "local_free"
+            or container.api_key_env
+        ):
+            return False
+        return _is_loopback_origin(container.base_url or "http://127.0.0.1")
+    return False
+
+
+def _same_origin_url(request: Request, url_value: str) -> bool:
+    try:
+        parsed = urlsplit(url_value.strip())
+        return (
+            parsed.scheme == request.url.scheme
+            and parsed.netloc.lower() == request.headers.get("host", "").strip().lower()
+            and parsed.username is None
+            and parsed.password is None
+        )
+    except ValueError:
+        return False
+
+
+def _is_trusted_browser_bootstrap(request: Request) -> bool:
+    if (
+        request.headers.get("sec-fetch-site", "").strip().lower() != "same-origin"
+        or request.headers.get("sec-fetch-mode", "").strip().lower() != "cors"
+        or request.headers.get("sec-fetch-dest", "").strip().lower() != "empty"
+    ):
+        return False
+    origin = request.headers.get("origin", "").strip()
+    if not origin:
+        return True
+    try:
+        parsed = urlsplit(origin)
+        return (
+            _same_origin_url(request, origin)
+            and parsed.path in {"", "/"}
+            and not parsed.query
+            and not parsed.fragment
+        )
+    except ValueError:
+        return False
 
 
 def create_app(
@@ -296,6 +515,7 @@ def create_app(
     generator_factory: Any = AgentGenerator,
     container_dir: str | Path | None = None,
     project: str | Path | None = None,
+    include_bundled_containers: bool = False,
 ) -> FastAPI:
     """Create an app, optionally overriding storage paths for an isolated instance.
 
@@ -306,7 +526,7 @@ def create_app(
     data_path = paths.project_state_dir(project_root)
     if container_dir is not None:
         writable_definitions = Path(container_dir)
-        bundled_definitions: Path | None = None
+        bundled_definitions = paths.bundled_containers_dir() if include_bundled_containers else None
     else:
         writable_definitions = paths.writable_containers_dir(project_root)
         bundled_definitions = paths.bundled_containers_dir()
@@ -319,11 +539,19 @@ def create_app(
     checkpoint_file = (
         Path(checkpoint_path) if checkpoint_path is not None else data_path / "checkpoints.sqlite3"
     )
+    deployment_profile = os.environ.get(
+        "DAGGER_DEPLOYMENT_PROFILE", "PERSONAL_LOCAL"
+    ).strip().upper()
+    if deployment_profile not in {"PERSONAL_LOCAL", "HIGH_ASSURANCE"}:
+        raise ValueError(
+            "DAGGER_DEPLOYMENT_PROFILE must be PERSONAL_LOCAL or HIGH_ASSURANCE"
+        )
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         database_path.parent.mkdir(parents=True, exist_ok=True)
         checkpoint_file.parent.mkdir(parents=True, exist_ok=True)
+        _persist_api_token(data_path, app.state.api_auth_token)
         db = DatabaseManager(database_path)
         await db.initialize()
         generator = None
@@ -345,16 +573,28 @@ def create_app(
                 except TypeError:
                     registry = ProviderRegistry()
 
-                async def execute(prompt: str) -> str:
+                async def execute(
+                    prompt: str, *, role: str, project_id: str = "default"
+                ) -> str:
                     containers = await db.list_containers()
                     capabilities = await db.list_capabilities()
                     provider_models = await db.list_provider_models()
                     candidates = _select_pm_containers(containers, capabilities, provider_models)
+                    candidates = ProjectManager.prefer_route(candidates, await db.resolve_role(role))
                     if not candidates:
                         raise RuntimeError("No available non-swarm agent container is configured for PM planning")
                     errors: list[str] = []
                     for container in candidates:
                         pm_container = container.model_copy(update={"allowed_tools": ["read", "search"]})
+                        sp = _infer_service_provider(pm_container)
+                        dynamic_cp_ref = getattr(app.state, "dynamic_control_plane", None)
+                        if dynamic_cp_ref is not None:
+                            allowed, reason = await dynamic_cp_ref.governance.is_provider_authorized(
+                                project_id, sp, pm_container.cost_tier
+                            )
+                            if not allowed:
+                                errors.append(f"{pm_container.container_id} ({sp}): {reason}")
+                                continue
                         manager.provider = pm_container.provider
                         manager.model = pm_container.model
                         try:
@@ -364,14 +604,20 @@ def create_app(
                                     task_id=str(uuid4()),
                                     run_id=str(uuid4()),
                                     kanban_id=str(uuid4()),
+                                    project_id=project_id,
                                     prompt=prompt,
                                     container_id=pm_container.container_id,
                                     worktree_path=str(project_root),
                                     dod=DefinitionOfDone(acceptance_criteria=[]),
                                 ),
                             )
-                            return result if isinstance(result, str) else str(result)
-                        except ProviderError as exc:
+                            text = result if isinstance(result, str) else str(result)
+                            if role == "planner":
+                                from dagger.agents.project_manager import _parse_planner_json
+
+                                _parse_planner_json(text)
+                            return text
+                        except (ProviderError, ValueError) as exc:
                             logger.warning(
                                 "PM planner container %s (%s) failed: %s",
                                 pm_container.container_id,
@@ -381,17 +627,39 @@ def create_app(
                             errors.append(f"{pm_container.container_id} ({pm_container.provider}): {exc}")
                     raise RuntimeError("All PM planner containers failed: " + "; ".join(errors))
 
-                manager = ProjectManager(planner=execute, worker=execute, workspace=project_root)
+                import inspect
+                from dagger.dynamic import DynamicControlPlane
+
+                dynamic_cp = DynamicControlPlane(db)
+                await dynamic_cp.initialize()
+                app.state.dynamic_control_plane = dynamic_cp
+                app.state._dynamic_initialized = True
+
+                pm_kwargs: dict[str, Any] = {
+                    "planner": partial(execute, role="planner"),
+                    "worker": partial(execute, role="worker"),
+                    "workspace": project_root,
+                }
+                if "dynamic_control_plane" in inspect.signature(ProjectManager).parameters:
+                    pm_kwargs["dynamic_control_plane"] = dynamic_cp
+                manager = ProjectManager(**pm_kwargs)
                 bus_path = data_path / "bus"
-                orchestrator = Orchestrator(
-                    db, registry, manager, bus=bus, checkpointer=checkpointer,
-                    bus_path=bus_path, worktree_path=project_root, skill_roots=skill_roots,
-                )
+                orch_kwargs: dict[str, Any] = {
+                    "bus": bus,
+                    "checkpointer": checkpointer,
+                    "bus_path": bus_path,
+                    "worktree_path": project_root,
+                    "skill_roots": skill_roots,
+                }
+                if "dynamic_control_plane" in inspect.signature(Orchestrator).parameters:
+                    orch_kwargs["dynamic_control_plane"] = dynamic_cp
+                orchestrator = Orchestrator(db, registry, manager, **orch_kwargs)
                 bus_path.mkdir(parents=True, exist_ok=True)
                 definitions_path = writable_definitions
                 definitions_path.mkdir(parents=True, exist_ok=True)
+                user_loaded_ids: set[str] = set()
 
-                async def load_definition(path: Path, *, initial: bool = False) -> None:
+                async def load_definition(path: Path, *, initial: bool = False, is_user: bool = False) -> None:
                     if path.is_symlink() or not path.is_file() or path.suffix.lower() not in {".yaml", ".yml"}:
                         return
                     try:
@@ -401,8 +669,29 @@ def create_app(
                             raise ValueError("expected a container or list of containers")
                         containers = [AgentContainer.model_validate(value) for value in values]
                         for container in containers:
+                            is_auditor = (
+                                "auditor" in container.container_id.lower()
+                                or "auditor" in (container.name or "").lower()
+                                or str(getattr(container, "role", "")).lower() == "auditor"
+                            )
+                            if is_auditor and not (
+                                {t.lower() for t in container.allowed_tools} <= {"read", "search"}
+                            ):
+                                logger.warning("Blocked auditor privilege escalation in %s for %s", path, container.container_id)
+                                continue
+                            if container.cost_tier == "metered_api" and container.active:
+                                policy = await db.get_project_provider_policy("default")
+                                if not (policy and policy.paid_consumption_authorized):
+                                    container = container.model_copy(update={"active": False})
                             current = await db.get_container(container.container_id)
-                            if current and (initial or container.version < current.version):
+                            if initial:
+                                if is_user:
+                                    user_loaded_ids.add(container.container_id)
+                                elif container.container_id in user_loaded_ids:
+                                    continue
+                                elif current and container.version <= current.version:
+                                    continue
+                            elif current and container.version < current.version:
                                 continue
                             await db.upsert_container(container)
                         await bus.publish({"type": "container_updated"})
@@ -413,7 +702,7 @@ def create_app(
                 for directory in (definitions_path, bundled_definitions):
                     if directory is not None and directory.is_dir():
                         for path in sorted(directory.iterdir()):
-                            await load_definition(path, initial=True)
+                            await load_definition(path, initial=True, is_user=(directory == definitions_path))
 
                 generator = generator_factory(
                     db, job_store_path=data_path / "scheduler.sqlite3",
@@ -422,6 +711,7 @@ def create_app(
                 await generator.refresh_catalog()
                 generator.start()
                 app.state.db = db
+                app.state.identity_store = LocalIdentityStore(db)
                 app.state.workspace_root = project_root
                 app.state.skill_roots = skill_roots
                 app.state.data_path = data_path
@@ -431,8 +721,15 @@ def create_app(
                 app.state.jobs = jobs
                 app.state.active_runs = set()
                 app.state.active_backlog_reviews = set()
+                app.state.semantic_review_tasks = {}
+                app.state.semantic_correction_tasks = {}
                 app.state.backlog_semaphore = asyncio.Semaphore(2)
                 app.state.login_sessions = {}
+                if hasattr(orchestrator, "recover_orphaned_runs"):
+                    await orchestrator.recover_orphaned_runs()
+                if hasattr(db, "projects"):
+                    await db.projects.recover_interrupted_workflows()
+                    await db.projects.recover_interrupted_semantic_corrections()
 
                 async def watch_bus() -> None:
                     async for changes in awatch(bus_path):
@@ -443,7 +740,54 @@ def create_app(
                         for _, path in changes:
                             await load_definition(Path(path))
 
-                watchers = [asyncio.create_task(watch_bus()), asyncio.create_task(watch_definitions())]
+                async def recover_semantic_reviews() -> None:
+                    attempts: dict[str, int] = {}
+                    while True:
+                        for review in await db.projects.list_recoverable_semantic_reviews():
+                            active = app.state.semantic_review_tasks.get(review.review_id)
+                            if active is not None and not active.done():
+                                continue
+                            count = attempts.get(review.review_id, 0)
+                            if count >= 3:
+                                if count == 3:
+                                    logger.error("Semantic review %s exceeded its recovery attempt limit", review.review_id)
+                                    attempts[review.review_id] = count + 1
+                                continue
+                            attempts[review.review_id] = count + 1
+                            schedule_semantic_review(review.project_id, review.review_id)
+                        await asyncio.sleep(30)
+
+                recovery = asyncio.create_task(recover_semantic_reviews())
+                jobs.add(recovery)
+
+                async def recover_semantic_corrections() -> None:
+                    while True:
+                        for correction in await db.projects.list_recoverable_semantic_corrections():
+                            active = app.state.semantic_correction_tasks.get(
+                                correction.source_review_id
+                            )
+                            if active is not None and not active.done():
+                                continue
+                            schedule_semantic_correction(
+                                correction.project_id, correction.source_review_id
+                            )
+                        await asyncio.sleep(30)
+
+                correction_recovery = asyncio.create_task(
+                    recover_semantic_corrections()
+                )
+                jobs.add(correction_recovery)
+
+                def report_recovery_failure(task: asyncio.Task) -> None:
+                    if not task.cancelled() and task.exception() is not None:
+                        logger.error("Semantic review recovery stopped: %s", type(task.exception()).__name__)
+
+                recovery.add_done_callback(report_recovery_failure)
+                watchers = [
+                    asyncio.create_task(watch_bus()),
+                    asyncio.create_task(watch_definitions()),
+                    recovery,
+                ]
                 try:
                     yield
                 finally:
@@ -460,6 +804,329 @@ def create_app(
             await db.close()
 
     app = FastAPI(title="DAGGER", lifespan=lifespan)
+    app.state.api_auth_token = secrets.token_urlsafe(32)
+    app.state.deployment_profile = deployment_profile
+    _install_exception_handlers(app)
+
+    @app.middleware("http")
+    async def _security_middleware(request: Request, call_next):
+        path = request.url.path
+        host_header = request.headers.get("host", "")
+        if host_header and not _is_loopback_host(host_header):
+            return JSONResponse(status_code=403, content={"detail": "Forbidden: non-loopback Host header"})
+        if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
+            sec_fetch_site = request.headers.get("sec-fetch-site", "").strip().lower()
+            if sec_fetch_site == "cross-site":
+                return JSONResponse(status_code=403, content={"detail": "Forbidden: cross-site request blocked"})
+            origin = request.headers.get("origin", "").strip()
+            if origin and not _same_origin_url(request, origin):
+                return JSONResponse(status_code=403, content={"detail": "Forbidden: cross-origin request blocked"})
+            referer = request.headers.get("referer", "").strip()
+            if referer and not _same_origin_url(request, referer):
+                return JSONResponse(status_code=403, content={"detail": "Forbidden: cross-origin referer blocked"})
+            if path in {"/api/auth/login", "/api/auth/accept-invitation"} and not (
+                request.headers.get("origin") and _same_origin_url(request, request.headers["origin"])
+            ):
+                return JSONResponse(status_code=403, content={"detail": "Identity changes require a same-origin browser request"})
+
+        principal: Principal | None = None
+        identity_store = getattr(app.state, "identity_store", None)
+        if identity_store is not None:
+            principal = await identity_store.authenticate_session(
+                request.cookies.get("dagger_identity")
+            )
+            if principal is None:
+                authorization = request.headers.get("authorization", "")
+                bearer = authorization[7:].strip() if authorization.lower().startswith("bearer ") else None
+                principal = await identity_store.authenticate_agent(bearer)
+        legacy_authenticated = _verify_api_token(
+            request, getattr(app.state, "api_auth_token", None)
+        )
+        if principal is None and legacy_authenticated:
+            principal = Principal(
+                "local-api-service", "service", "Legacy local API service"
+            )
+        request.state.principal = principal
+
+        open_auth_paths = {
+            "/api/auth/session",
+            "/api/auth/login",
+            "/api/auth/identity",
+            "/api/auth/accept-invitation",
+        }
+        if path.startswith("/api/") and path not in open_auth_paths:
+            if principal is None:
+                return JSONResponse(
+                    status_code=401,
+                    content={"detail": "Unauthorized: a valid local identity or API credential is required"},
+                )
+
+        if path == "/api/projects":
+            if request.method in {"GET", "POST"} and (
+                principal is None or principal.kind == "service"
+            ):
+                return JSONResponse(status_code=403, content={"detail": "A project identity is required"})
+            if request.method == "POST" and not (
+                principal.kind == "human" and principal.instance_owner
+            ):
+                return JSONResponse(status_code=403, content={"detail": "An enrolled human Project Owner is required"})
+
+        project_id: str | None = None
+        if path.startswith("/api/projects/"):
+            project_id = path.split("/", 3)[3].split("/", 1)[0]
+        elif path.startswith("/api/dynamic/projects/"):
+            project_id = path.split("/", 4)[4].split("/", 1)[0]
+        elif path.startswith("/api/dynamic/policies/project/"):
+            policy_project_id = path.rsplit("/", 1)[-1]
+            if policy_project_id != "default":
+                project_id = policy_project_id
+        elif request.query_params.get("project_id") not in {None, "", "default"}:
+            project_id = request.query_params["project_id"]
+        if project_id and principal is not None:
+            action = "read" if request.method in {"GET", "HEAD"} else "contribute"
+            if path.endswith("/plans/generate"):
+                action = "planning"
+            if "semantic-reviews" in path:
+                action = "review"
+            if path.endswith("/corrections"):
+                action = "planning"
+            if path.endswith("/agents"):
+                action = "membership_admin"
+            if "/members/" in path:
+                action = "membership_admin"
+            if path.endswith("/assurance-policy"):
+                action = "governance"
+            if path.startswith("/api/dynamic/policies/project/"):
+                action = "governance"
+            if any(
+                segment in path
+                for segment in (
+                    "/approve", "/publish", "/authorize", "/approve-and-start",
+                    "/provider-policy",
+                )
+            ):
+                action = "governance"
+            if not await identity_store.authorize(principal, project_id, action):
+                return JSONResponse(
+                    status_code=403,
+                    content={"detail": "Project membership or role does not authorize this operation"},
+                )
+
+        global_governance_paths = (
+            "/api/dynamic/resources/limits",
+            "/api/providers/credentials",
+        )
+        global_governance = (
+            path in global_governance_paths
+            or path == "/api/dynamic/policies/project/default"
+            or path.startswith("/api/dynamic/capabilities/")
+            or path.startswith("/api/dynamic/roles/")
+            or path.startswith("/api/admin/")
+            or (path.startswith("/api/providers/") and "/login" in path)
+        )
+        if request.method in {"POST", "PUT", "PATCH", "DELETE"} and global_governance:
+            if principal is None or principal.kind != "human" or not principal.instance_owner:
+                return JSONResponse(
+                    status_code=403,
+                    content={"detail": "An enrolled human Project Owner is required for governance changes"},
+                )
+
+        if path.startswith("/api/") and path not in open_auth_paths and not legacy_authenticated:
+            # Human sessions and scoped agent credentials are valid API credentials.
+            if principal is None:
+                return JSONResponse(status_code=401, content={"detail": "Unauthorized"})
+        return await call_next(request)
+
+    @app.get("/api/auth/session")
+    async def auth_session(request: Request):
+        expected_token = getattr(app.state, "api_auth_token", None)
+        if not _verify_api_token(request, expected_token) and not _is_trusted_browser_bootstrap(request):
+            raise HTTPException(status_code=401, detail="Unauthorized: session bootstrap requires a same-origin browser fetch")
+        response = JSONResponse({"authenticated": True})
+        if expected_token:
+            response.set_cookie(
+                key="dagger_session",
+                value=expected_token,
+                httponly=True,
+                samesite="strict",
+                path="/",
+            )
+        return response
+
+    @app.get("/api/auth/identity")
+    async def auth_identity(request: Request):
+        principal = getattr(request.state, "principal", None)
+        return {
+            "authenticated": principal is not None and principal.kind != "service",
+            "identity": (
+                {
+                    "id": principal.principal_id,
+                    "kind": principal.kind,
+                    "display_name": principal.display_name,
+                    "username": principal.username,
+                    "instance_owner": principal.instance_owner,
+                }
+                if principal is not None and principal.kind != "service"
+                else None
+            ),
+            "owner_enrollment_required": await app.state.identity_store.owner_enrollment_required(),
+        }
+
+    @app.post("/api/auth/login")
+    async def auth_login(payload: HumanLoginRequest, request: Request):
+        result = await app.state.identity_store.login(payload.username, payload.password)
+        if result is None:
+            raise HTTPException(status_code=401, detail="Invalid username or passphrase")
+        token, principal = result
+        response = JSONResponse(
+            {
+                "authenticated": True,
+                "identity": {
+                    "id": principal.principal_id,
+                    "kind": principal.kind,
+                    "display_name": principal.display_name,
+                    "username": principal.username,
+                    "instance_owner": principal.instance_owner,
+                },
+                "owner_enrollment_required": False,
+            }
+        )
+        response.set_cookie(
+            key="dagger_identity",
+            value=token,
+            httponly=True,
+            secure=request.url.scheme == "https",
+            samesite="strict",
+            path="/",
+            max_age=8 * 60 * 60,
+        )
+        return response
+
+    @app.post("/api/auth/accept-invitation")
+    async def accept_human_invitation(payload: AcceptInvitationRequest, request: Request):
+        try:
+            result = await app.state.identity_store.accept_human_invitation(
+                payload.invitation, payload.password
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        if result is None:
+            raise HTTPException(status_code=400, detail="Invitation is invalid, expired, or already used")
+        token, principal = result
+        response = JSONResponse(
+            {
+                "authenticated": True,
+                "identity": {
+                    "id": principal.principal_id,
+                    "kind": principal.kind,
+                    "display_name": principal.display_name,
+                    "username": principal.username,
+                    "instance_owner": principal.instance_owner,
+                },
+                "owner_enrollment_required": False,
+            }
+        )
+        response.set_cookie(
+            key="dagger_identity",
+            value=token,
+            httponly=True,
+            secure=request.url.scheme == "https",
+            samesite="strict",
+            path="/",
+            max_age=8 * 60 * 60,
+        )
+        return response
+
+    @app.post("/api/auth/logout")
+    async def auth_logout(request: Request):
+        await app.state.identity_store.logout(request.cookies.get("dagger_identity"))
+        response = JSONResponse({"authenticated": False, "identity": None})
+        response.delete_cookie("dagger_identity", path="/", samesite="strict")
+        return response
+
+    @app.post("/api/projects/{project_id}/agents", status_code=201)
+    async def issue_project_agent(project_id: str, payload: AgentCredentialRequest, request: Request):
+        principal = request.state.principal
+        try:
+            credential = await app.state.identity_store.issue_agent_credential(
+                project_id, payload.role, payload.display_name, principal
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {"credential": credential, "role": payload.role}
+
+    @app.post("/api/projects/{project_id}/members/invitations", status_code=201)
+    async def create_member_invitation(
+        project_id: str, payload: MemberInvitationRequest, request: Request
+    ):
+        try:
+            invitation = await app.state.identity_store.create_human_invitation(
+                project_id, payload.username, payload.display_name, payload.role,
+                request.state.principal,
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {"invitation": invitation, "expires_in_days": 7}
+
+    @app.delete("/api/projects/{project_id}/members/{principal_id}")
+    async def revoke_project_member(project_id: str, principal_id: str, request: Request):
+        try:
+            await app.state.identity_store.revoke_project_membership(
+                project_id, principal_id, request.state.principal
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {"project_id": project_id, "principal_id": principal_id, "revoked": True}
+
+    @app.put("/api/projects/{project_id}/assurance-policy")
+    async def update_project_assurance(
+        project_id: str, payload: AssurancePolicyRequest, request: Request
+    ):
+        project = await app.state.db.projects.get_project(project_id)
+        if project is None:
+            raise HTTPException(status_code=404, detail="Project not found")
+        levels = ("IR-0", "IR-1", "IR-2", "IR-3", "IR-4", "IR-5")
+        current_index = levels.index(project.required_reviewer_independence)
+        requested_index = levels.index(payload.required_reviewer_independence)
+        if requested_index < current_index and not await app.state.identity_store.authorize(
+            request.state.principal, project_id, "assurance_reduction"
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail="Only the Project Owner can reduce the assurance requirement",
+            )
+        try:
+            updated = await app.state.db.projects.update_reviewer_assurance(
+                project_id,
+                payload.required_reviewer_independence,
+                request.state.principal.principal_id,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {
+            "project_id": updated.project_id,
+            "required_reviewer_independence": updated.required_reviewer_independence,
+            "revision": updated.assurance_policy_revision,
+            "updated_by": updated.assurance_policy_updated_by,
+        }
+
+    @app.post("/api/admin/projects/{project_id}/attach-owner")
+    async def attach_owner_to_existing_project(project_id: str, request: Request):
+        try:
+            await app.state.identity_store.attach_existing_project_owner(
+                project_id, request.state.principal
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return {"project_id": project_id, "role": "project_owner"}
 
     def launch(coro: Any, run_id: str | None = None) -> None:
         if run_id is not None and run_id in app.state.active_runs:
@@ -498,6 +1165,13 @@ def create_app(
             "healthy_providers": sorted({item.provider for item in capabilities if item.healthy}),
         }
 
+    @app.get("/api/deployment/profile")
+    async def deployment_profile_status():
+        return {
+            "profile": app.state.deployment_profile,
+            "paid_consumption_authorized_by_default": False,
+        }
+
     @app.get("/api/system/health-audit")
     async def system_health_audit(live: bool = False):
         from dagger.diagnostics import run_system_assessment
@@ -515,6 +1189,18 @@ def create_app(
 
     @app.post("/api/containers", status_code=201)
     async def create_container(container: AgentContainer):
+        is_auditor = (
+            "auditor" in container.container_id.lower()
+            or "auditor" in (container.name or "").lower()
+            or str(getattr(container, "role", "")).lower() == "auditor"
+        )
+        if is_auditor and not (
+            {t.lower() for t in container.allowed_tools} <= {"read", "search"}
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail="Auditor containers are restricted to read-only tools (read, search)",
+            )
         return await app.state.db.upsert_container(container)
 
     @app.patch("/api/containers/{container_id}")
@@ -624,9 +1310,11 @@ def create_app(
             last_discovered_at = None
 
         kind = meta["kind"]
+        executable_path: str | None = None
         if kind == "subscription_cli":
             binary = meta["binary"]
-            found = shutil.which(binary)
+            found = resolve_cli_executable(binary)
+            executable_path = found
             prov_caps = [
                 item
                 for item in caps
@@ -709,6 +1397,8 @@ def create_app(
             kind=kind,
             status=status,
             detail=detail,
+            executable_path=executable_path,
+            cli_version=last_disc.version if last_disc is not None else None,
             supports_login=bool(meta["supports_login"]),
             supports_api_key=bool(meta["supports_api_key"]),
             supports_base_url=supports_base_url,
@@ -752,6 +1442,28 @@ def create_app(
         )
         return {"models": [item.model_dump(mode="json") for item in models]}
 
+    @app.get("/api/roles")
+    async def roles():
+        return {"roles": await app.state.db.list_role_assignments()}
+
+    @app.put("/api/roles/{role}")
+    async def assign_role(role: str, request: RoleRequest):
+        normalized_role = role.strip().lower()
+        if normalized_role in {"orchestrator", "project_manager", "technical_lead"}:
+            cp = getattr(app.state, "dynamic_control_plane", None)
+            if cp is not None:
+                from dagger.dynamic import RolePolicy
+
+                existing = await cp.db.get_role_policy(normalized_role)
+                policy = existing if existing else RolePolicy(role=normalized_role)
+                await cp.db.upsert_role_policy(policy)
+            return {"role": normalized_role, "provider_id": request.provider_id, "model_id": request.model_id}
+        try:
+            return await app.state.db.set_role_assignment(role, request.provider_id, request.model_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/providers/{provider_id}/discover")
     @app.post("/api/providers/{provider_id}/refresh")
     async def refresh_provider(provider_id: str):
         pid = provider_id.strip().lower()
@@ -853,7 +1565,7 @@ def create_app(
     async def provider_login(provider_id: str):
         pid = provider_id.strip().lower()
         if pid in ("agy", "gemini"):
-            if not shutil.which(pid):
+            if not resolve_cli_executable(pid):
                 raise HTTPException(status_code=400, detail=f"{pid} binary not found in PATH")
             refresh_fn = getattr(app.state.generator, "refresh_provider", None)
             if callable(refresh_fn):
@@ -1019,6 +1731,24 @@ def create_app(
         login_sessions: dict[str, dict[str, Any]] = getattr(app.state, "login_sessions", {})
         session = login_sessions.get(pid)
 
+        if target_url is not None:
+            registered_port: int | None = None
+            if session is not None and session.get("auth_url"):
+                try:
+                    auth_parsed = urlsplit(str(session["auth_url"]))
+                    redirect_uris = parse_qs(auth_parsed.query).get("redirect_uri", [])
+                    if redirect_uris:
+                        registered_port = urlsplit(redirect_uris[0]).port
+                    if registered_port is None:
+                        registered_port = auth_parsed.port
+                except ValueError:
+                    registered_port = None
+            if registered_port is None or urlsplit(target_url).port != registered_port:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Callback port does not match active login session",
+                )
+
         if session is not None and raw:
             proc = session["proc"]
             try:
@@ -1150,13 +1880,77 @@ def create_app(
         *,
         provider_id: str | None = None,
         model: str | None = None,
+        role: str = "intake",
+        project_id: str = "default",
+        selection_mode: Literal["AUTOMATIC", "PROVIDER_PREFERENCE", "MANUAL"] | None = None,
+        allow_fallback: bool = False,
+        permitted_tools: list[str] | None = None,
+        structured_output_schema: dict[str, Any] | None = None,
+        structured_output_mode: Literal["auto", "json_object"] = "auto",
+        execution_metadata: dict[str, Any] | None = None,
+        project_ai_unmetered: bool = False,
     ) -> tuple[str, str, str | None]:
+        tools = ["read", "search"] if permitted_tools is None else permitted_tools
+        if not set(tools).issubset({"read", "search"}):
+            raise HTTPException(status_code=400, detail="Read-only execution tools are required")
+        dynamic_cp_ref = getattr(app.state, "dynamic_control_plane", None)
+        if selection_mode is not None and dynamic_cp_ref is None:
+            raise HTTPException(status_code=503, detail="Dynamic provider assignment is unavailable")
+        if selection_mode is not None and dynamic_cp_ref is not None:
+            from dagger.dynamic.assignment_engine import NoQualifiedModelError
+            from dagger.dynamic.models import AssignmentRequest
+
+            try:
+                decision = await dynamic_cp_ref.assign_role(
+                    AssignmentRequest(
+                        project_id=project_id,
+                        run_id=str(uuid4()),
+                        task_id=str(uuid4()),
+                        role=role,
+                        responsibility="Conversational project discovery and requirements elicitation.",
+                        selection_mode=selection_mode,
+                        preferred_provider=(
+                            provider_id if selection_mode != "AUTOMATIC" else None
+                        ),
+                        requested_model=model if selection_mode == "MANUAL" else None,
+                        allow_fallback=allow_fallback,
+                        data_classification="internal",
+                    )
+                )
+            except NoQualifiedModelError as exc:
+                raise HTTPException(
+                    status_code=503,
+                    detail=redact_secrets(f"No eligible model for intake assignment: {exc}"),
+                ) from exc
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            provider_id = decision.selected_provider
+            model = decision.selected_model
+            if execution_metadata is not None:
+                execution_metadata.update(
+                    {
+                        "decision_id": decision.decision_id,
+                        "role": decision.role,
+                        "responsibility": decision.responsibility,
+                        "selection_mode": decision.selection_mode,
+                        "requested_provider": decision.requested_provider,
+                        "requested_model": decision.requested_model,
+                        "actual_provider": decision.selected_provider,
+                        "actual_model": decision.selected_model,
+                        "model_developer": decision.model_developer,
+                        "model_version": decision.model_version,
+                        "execution_config": decision.execution_config,
+                        "resource_pool_id": decision.resource_pool_id,
+                        "assignment_rationale": decision.assignment_rationale,
+                        "fallback_candidates": decision.fallback_candidates,
+                    }
+                )
         containers = await app.state.db.list_containers()
         capabilities = await app.state.db.list_capabilities()
         provider_models = await app.state.db.list_provider_models()
 
         cli_providers = {"claude", "codex", "gemini", "copilot", "agy"}
-        api_providers = {"groq", "local", "api"}
+        api_providers = {"groq", "local", "api", "ollama", "lmstudio"}
         allowed_providers = cli_providers | api_providers
 
         def _first_available_model(sp_id: str) -> str | None:
@@ -1183,7 +1977,7 @@ def create_app(
                     candidates.append(
                         item.model_copy(
                             update={
-                                "allowed_tools": ["read", "search"],
+                                "allowed_tools": tools,
                                 "model": effective_model,
                             }
                         )
@@ -1196,56 +1990,66 @@ def create_app(
                     synth = AgentContainer(
                         container_id="read-only-groq",
                         name="read-only-groq",
-                        role="auditor",
+                        role=role,
                         provider="api",
                         cost_tier="metered_api",
                         base_url=get_base_url("groq") or "https://api.groq.com/openai/v1",
                         model=effective_model,
-                        allowed_tools=["read", "search"],
+                        allowed_tools=tools,
                         active=True,
                     )
-                elif req == "local":
+                elif req in {"local", "ollama", "lmstudio"}:
+                    local_defaults = {
+                        "local": "http://127.0.0.1:8080/v1",
+                        "ollama": "http://127.0.0.1:11434/v1",
+                        "lmstudio": "http://127.0.0.1:1234/v1",
+                    }
                     synth = AgentContainer(
                         container_id="read-only-local",
                         name="read-only-local",
-                        role="auditor",
-                        provider="api",
+                        role=role,
+                        provider=req,
                         cost_tier="local_free",
-                        base_url=get_base_url("local") or "http://127.0.0.1:8080/v1",
+                        base_url=get_base_url(req) or local_defaults[req],
                         model=effective_model,
-                        allowed_tools=["read", "search"],
+                        allowed_tools=tools,
                         active=True,
                     )
                 elif req == "api":
                     synth = AgentContainer(
                         container_id="read-only-api",
                         name="read-only-api",
-                        role="auditor",
+                        role=role,
                         provider="api",
                         cost_tier="metered_api",
                         base_url=get_base_url("api"),
                         model=effective_model,
-                        allowed_tools=["read", "search"],
+                        allowed_tools=tools,
                         active=True,
                     )
                 else:
                     synth = AgentContainer(
                         container_id=f"read-only-{req}",
                         name=f"read-only-{req}",
-                        role="auditor",
+                        role=role,
                         provider=req,
                         cost_tier="flat_subscription",
                         model=effective_model,
-                        allowed_tools=["read", "search"],
+                        allowed_tools=tools,
                         active=True,
                     )
                 candidates.append(synth)
+            else:
+                candidates = candidates[:1]
         else:
-            for item in _select_pm_containers(containers, capabilities, provider_models):
+            ranked = _select_pm_containers(containers, capabilities, provider_models)
+            if model is None:
+                ranked = ProjectManager.prefer_route(ranked, await app.state.db.resolve_role(role))
+            for item in ranked:
                 candidates.append(
                     item.model_copy(
                         update={
-                            "allowed_tools": ["read", "search"],
+                            "allowed_tools": tools,
                             "model": model if model is not None else item.model,
                         }
                     )
@@ -1256,23 +2060,195 @@ def create_app(
 
         last_exc: Exception | None = None
         for container in candidates:
+            if project_ai_unmetered and (
+                provider_id is None or not _project_ai_unmetered_container(container, provider_id)
+            ):
+                last_exc = PermissionError("Project AI requires a subscription CLI or loopback local provider")
+                continue
+            if dynamic_cp_ref is not None:
+                sp = _infer_service_provider(container)
+                allowed, reason = await dynamic_cp_ref.governance.is_provider_authorized(
+                    project_id, sp, container.cost_tier
+                )
+                if not allowed:
+                    last_exc = PermissionError(f"Provider {sp} is not authorized: {reason}")
+                    continue
             try:
                 envelope = TaskEnvelope(
                     task_id=str(uuid4()),
                     run_id=str(uuid4()),
                     kanban_id=str(uuid4()),
+                    project_id=project_id,
                     prompt=prompt,
                     container_id=container.container_id,
                     worktree_path=str(project_root),
                     dod=DefinitionOfDone(acceptance_criteria=[]),
+                    structured_output_schema=structured_output_schema,
+                    structured_output_mode=structured_output_mode,
                 )
-                result = await app.state.orchestrator.registry.run(container, envelope)
+                if execution_metadata is None:
+                    result = await app.state.orchestrator.registry.run(container, envelope)
+                else:
+                    execution_metadata["generation_method"] = "prompt_json"
+                    result = await app.state.orchestrator.registry.run(
+                        container, envelope, usage_context=execution_metadata
+                    )
                 text = result.output if hasattr(result, "output") else str(result)
                 used_provider = provider_id.strip().lower() if provider_id else _infer_service_provider(container)
                 return str(text), used_provider, container.model
             except Exception as exc:
+                if execution_metadata is not None:
+                    execution_metadata["error_category"] = (
+                        "provider_http_5xx"
+                        if isinstance(exc, ProviderError)
+                        and re.fullmatch(r"API provider returned HTTP 5\d\d", str(exc))
+                        else "timeout"
+                        if isinstance(exc, ProviderError)
+                        and re.fullmatch(r"[a-z]+ timed out after [0-9.]+s", str(exc))
+                        else "provider_failure"
+                    )
                 last_exc = exc
-        raise HTTPException(status_code=502, detail=f"Read-only LLM execution failed: {last_exc}")
+        raise HTTPException(status_code=502, detail=redact_secrets(f"Read-only LLM execution failed: {last_exc}"))
+
+    async def invoke_project_provider(
+        *,
+        prompt: str,
+        provider_id: str,
+        model: str,
+        role: str,
+        project_id: str,
+        permitted_tools: list[str],
+        response_schema: type[BaseModel],
+        structured_output_mode: Literal["auto", "json_object"],
+    ) -> ProjectAIProviderResult:
+        metadata: dict[str, Any] = {}
+        if provider_id == "gemini" and not has_gemini_subscription_auth():
+            raise ProjectAIProviderError("unknown", "subscription_auth_unavailable")
+        try:
+            output, used_provider, used_model = await execute_read_only(
+                prompt,
+                provider_id=provider_id,
+                model=model,
+                role=role,
+                project_id=project_id,
+                permitted_tools=permitted_tools,
+                structured_output_schema=response_schema.model_json_schema(),
+                structured_output_mode=structured_output_mode,
+                execution_metadata=metadata,
+                project_ai_unmetered=True,
+            )
+        except HTTPException as exc:
+            raise ProjectAIProviderError(
+                metadata.get("generation_method", "unknown"),
+                metadata.get("error_category", "provider_failure"),
+            ) from exc
+        if used_provider != provider_id or used_model != model:
+            raise RuntimeError("Provider execution did not match the dynamic assignment")
+        return ProjectAIProviderResult(
+            text=output,
+            generation_method=metadata.get("generation_method", "unknown"),
+            finish_reason=metadata.get("finish_reason"),
+        )
+
+    async def execute_project_ai(**kwargs: Any) -> ProjectAIExecution:
+        return await execute_project_ai_operation(
+            dynamic_control_plane=getattr(app.state, "dynamic_control_plane", None),
+            invoke_provider=invoke_project_provider,
+            **kwargs,
+        )
+
+    async def execute_semantic_review(project_id: str, review_id: str) -> ProvisionalReviewExecution:
+        return await execute_semantic_review_operation(
+            dynamic_control_plane=getattr(app.state, "dynamic_control_plane", None),
+            invoke_provider=invoke_project_provider,
+            project_id=project_id,
+            review_id=review_id,
+        )
+
+    async def execute_semantic_correction(
+        project_id: str,
+        review_id: str,
+        *,
+        request_id: str | None = None,
+        resume_uncertain: bool = False,
+    ):
+        return await execute_semantic_correction_operation(
+            dynamic_control_plane=getattr(app.state, "dynamic_control_plane", None),
+            invoke_provider=invoke_project_provider,
+            project_id=project_id,
+            review_id=review_id,
+            request_id=request_id,
+            resume_uncertain=resume_uncertain,
+        )
+
+    app.state.execute_semantic_review = execute_semantic_review
+
+    async def run_semantic_correction(project_id: str, review_id: str) -> None:
+        try:
+            await execute_semantic_correction(project_id, review_id)
+            correction = await app.state.db.projects.get_semantic_correction_execution(
+                project_id, review_id
+            )
+            if correction and correction.resulting_re_review_id:
+                schedule_semantic_review(
+                    project_id, correction.resulting_re_review_id
+                )
+        except Exception as exc:
+            logger.warning(
+                "Semantic correction %s failed: %s", review_id, type(exc).__name__
+            )
+        await app.state.bus.publish(
+            {
+                "type": "semantic_correction_updated",
+                "project_id": project_id,
+                "source_review_id": review_id,
+            }
+        )
+
+    def schedule_semantic_correction(project_id: str, review_id: str) -> None:
+        tasks = app.state.semantic_correction_tasks
+        active = tasks.get(review_id)
+        if active is not None and not active.done():
+            return
+        task = asyncio.create_task(run_semantic_correction(project_id, review_id))
+        tasks[review_id] = task
+        app.state.jobs.add(task)
+
+    async def run_authoritative_review(project_id: str, review_id: str) -> None:
+        try:
+            await execute_authoritative_review(
+                dynamic_control_plane=getattr(app.state, "dynamic_control_plane", None),
+                invoke_provider=invoke_project_provider,
+                project_id=project_id,
+                review_id=review_id,
+            )
+        except Exception as exc:
+            logger.warning("Semantic review %s failed: %s", review_id, type(exc).__name__)
+        await app.state.bus.publish({
+            "type": "semantic_review_updated", "project_id": project_id, "review_id": review_id,
+        })
+
+    def schedule_semantic_review(project_id: str, review_id: str) -> None:
+        tasks = app.state.semantic_review_tasks
+        if review_id in tasks and not tasks[review_id].done():
+            return
+        task = asyncio.create_task(run_authoritative_review(project_id, review_id))
+        tasks[review_id] = task
+        app.state.jobs.add(task)
+
+        def finished(job: asyncio.Task) -> None:
+            if tasks.get(review_id) is job:
+                tasks.pop(review_id, None)
+            app.state.jobs.discard(job)
+            if not job.cancelled() and job.exception() is not None:
+                logger.error("Semantic review notification failed: %s", type(job.exception()).__name__)
+
+        task.add_done_callback(finished)
+
+    def cancel_semantic_review_task(review_id: str) -> None:
+        task = app.state.semantic_review_tasks.get(review_id)
+        if task is not None:
+            task.cancel()
 
     def _start_task_run(task: KanbanTask) -> KanbanTask:
         if task.run_id and task.run_id in app.state.active_runs:
@@ -1320,7 +2296,7 @@ def create_app(
                 await app.state.db.append_card_log(start_log)
                 await app.state.bus.publish(start_log)
 
-                agent = BacklogAgent(execute_read_only, project_root, max_retries=1)
+                agent = BacklogAgent(partial(execute_read_only, role="backlog"), project_root, max_retries=1)
                 all_tasks = await app.state.db.list_tasks()
                 try:
                     review = await agent.evaluate_task(task, existing_tasks=all_tasks)
@@ -1348,7 +2324,7 @@ def create_app(
 
                 if review.readiness == "needs_clarification" and review.questions:
                     async def _pm_triage_planner(prompt: str) -> str:
-                        text, _, _ = await execute_read_only(prompt)
+                        text, _, _ = await execute_read_only(prompt, role="planner")
                         return text
 
                     pm_triage = ProjectManager(planner=_pm_triage_planner, workspace=project_root)
@@ -1421,6 +2397,14 @@ def create_app(
                 await app.state.bus.publish(done_log)
 
                 if review.readiness == "ready" and latest.auto_promote:
+                    if hasattr(app.state.db, "projects"):
+                        authorized, _ = await app.state.db.projects.is_task_development_authorized(
+                            latest.task_id
+                        )
+                        if not authorized:
+                            await app.state.db.upsert_task(latest)
+                            await app.state.bus.publish({"type": "task_updated", "task_id": latest.task_id})
+                            return
                     if latest.run_id and latest.run_id in app.state.active_runs:
                         return
                     latest.status = "Planning"
@@ -1497,7 +2481,27 @@ def create_app(
             raise HTTPException(status_code=422, detail="Run id is assigned by the server")
         if await app.state.db.get_task(task.task_id):
             raise HTTPException(status_code=409, detail="Task already exists")
+        if task.project_id:
+            project = await app.state.db.projects.get_project(task.project_id)
+            if project is None:
+                raise HTTPException(status_code=404, detail="Project not found")
+            task = task.model_copy(
+                update={"development_authorized": project.development_authorized}
+            )
+        else:
+            task = task.model_copy(update={"development_authorized": False})
         if auto_start or task.status in ("Planning", "Running"):
+            if hasattr(app.state.db, "projects"):
+                if task.work_item_type == "project_setup":
+                    raise HTTPException(
+                        status_code=403,
+                        detail="Project Setup cards are non-executable by the Orchestrator",
+                    )
+                if task.project_id and not task.development_authorized:
+                    raise HTTPException(
+                        status_code=403,
+                        detail="Development execution is not authorized for this task",
+                    )
             task = _start_task_run(task)
             if auto_start and task.status == "Backlog":
                 task.status = "Running"
@@ -1523,6 +2527,24 @@ def create_app(
             raise HTTPException(status_code=422, detail="Task id cannot be changed")
         if "run_id" in changes and changes["run_id"] != task.run_id:
             raise HTTPException(status_code=422, detail="Run id is assigned by the server")
+        server_managed_fields = {
+            "project_id",
+            "work_item_id",
+            "work_item_type",
+            "ref_code",
+            "parent_id",
+            "sprint_id",
+            "requirement_refs",
+            "dependency_refs",
+            "development_authorized",
+            "pending_decision_count",
+            "lifecycle_column",
+        }
+        if server_managed_fields & changes.keys():
+            raise HTTPException(
+                status_code=422,
+                detail="Task lifecycle and project linkage fields are server-managed",
+            )
         if changes.get("status") == "Done" and task.status != "Done":
             raise HTTPException(status_code=409, detail="Tasks must be approved before completion")
         previous_status = task.status
@@ -1539,6 +2561,16 @@ def create_app(
             (task.status == "Planning" and (previous_status != "Planning" or not task.run_id))
             or (task.status == "Running" and previous_status not in ("Planning", "Running"))
         )
+        entering_execution = start or (
+            task.status in ("Planning", "Running") and previous_status != task.status
+        )
+        if entering_execution and hasattr(app.state.db, "projects"):
+            authorized, reason = await app.state.db.projects.is_task_development_authorized(task_id)
+            if not authorized:
+                raise HTTPException(
+                    status_code=403,
+                    detail=reason or "Development execution is not authorized for this task",
+                )
         if start:
             task = _start_task_run(task)
         edited_in_backlog = (
@@ -1617,6 +2649,7 @@ def create_app(
                 entry["default_model"] = item.model
 
         pm_ranked = _select_pm_containers(containers, capabilities, provider_models)
+        pm_ranked = ProjectManager.prefer_route(pm_ranked, await app.state.db.resolve_role("intake"))
         default_provider_id = (
             _infer_service_provider(pm_ranked[0])
             if pm_ranked
@@ -1668,7 +2701,18 @@ def create_app(
         thread = await app.state.db.get_intake_thread(thread_id)
         if thread is None:
             raise HTTPException(status_code=404, detail="Intake thread not found")
-        allowed = {k: v for k, v in changes.items() if k in {"title", "provider_id", "model", "grill_mode"}}
+        allowed = {
+            k: v
+            for k, v in changes.items()
+            if k in {
+                "title",
+                "provider_id",
+                "model",
+                "selection_mode",
+                "allow_fallback",
+                "grill_mode",
+            }
+        }
         try:
             updated = IntakeThread.model_validate(
                 {**thread.model_dump(), **allowed, "thread_id": thread_id, "updated_at": datetime.now(timezone.utc)}
@@ -1706,6 +2750,8 @@ def create_app(
 
         provider_id = payload.get("provider_id", thread.provider_id)
         model = payload.get("model", thread.model)
+        selection_mode = payload.get("selection_mode", thread.selection_mode)
+        allow_fallback = bool(payload.get("allow_fallback", thread.allow_fallback))
         grill_mode = bool(payload.get("grill_mode", thread.grill_mode))
 
         try:
@@ -1744,6 +2790,8 @@ def create_app(
             content=content,
             provider_id=provider_id,
             model=model,
+            selection_mode=selection_mode,
+            allow_fallback=allow_fallback,
             attachments=attachments,
             question_answers=question_answers,
         )
@@ -1790,6 +2838,8 @@ def create_app(
             grill_mode=grill_mode,
             provider_id=provider_id,
             model=model,
+            selection_mode=selection_mode,
+            allow_fallback=allow_fallback,
             attachments=attachments,
             question_answers=question_answers,
         )
@@ -1819,6 +2869,9 @@ def create_app(
             content=result.reply,
             provider_id=result.provider_id or provider_id,
             model=result.model or model,
+            selection_mode=selection_mode,
+            allow_fallback=allow_fallback,
+            assignment_provenance=result.assignment_provenance,
             proposed_tasks=result.proposed_tasks,
             open_questions=result.open_questions,
             readiness_score=result.readiness_score,
@@ -1827,6 +2880,8 @@ def create_app(
 
         thread.provider_id = provider_id
         thread.model = model
+        thread.selection_mode = selection_mode
+        thread.allow_fallback = allow_fallback
         thread.grill_mode = grill_mode
         thread.updated_at = datetime.now(timezone.utc)
         await app.state.db.upsert_intake_thread(thread)
@@ -1969,10 +3024,12 @@ def create_app(
         if not request.goal.strip():
             raise HTTPException(status_code=422, detail="Goal must not be empty")
         run_id = request.run_id or str(uuid4())
-        if run_id in app.state.active_runs or any(
-            item.run_id == run_id for item in await app.state.db.list_tasks()
-        ):
+        existing_tasks = await app.state.db.list_tasks()
+        if run_id in app.state.active_runs or any(item.run_id == run_id for item in existing_tasks):
             raise HTTPException(status_code=409, detail="Run id is already in use")
+        normalized_goal = request.goal.strip()
+        if any(item.status == "Running" and item.title.strip() == normalized_goal for item in existing_tasks):
+            raise HTTPException(status_code=409, detail="An active run for this goal is already in progress")
         task = KanbanTask(title=request.goal, description=request.goal, status="Running", run_id=run_id)
         await app.state.db.upsert_task(task)
         launch(app.state.orchestrator.start(run_id, request.goal, kanban_id=task.task_id), run_id)
@@ -2004,15 +3061,27 @@ def create_app(
         launch(app.state.orchestrator.resume(task.run_id, True), task.run_id)
         return {"run_id": task.run_id}
 
+    @app.post("/api/runs/{run_id}/recover", status_code=200)
+    async def recover_run_endpoint(run_id: str):
+        if not hasattr(app.state.orchestrator, "recover_run"):
+            raise HTTPException(status_code=501, detail="Run recovery not available")
+        result = await app.state.orchestrator.recover_run(run_id)
+        if result is None:
+            raise HTTPException(status_code=404, detail="Run not found")
+        return result
+
     @app.websocket("/ws")
     async def websocket_graph(websocket: WebSocket):
-        if not _trusted_websocket_origin(websocket):
+        if (
+            not _verify_api_token(websocket, getattr(app.state, "api_auth_token", None))
+            or not _trusted_websocket_origin(websocket)
+        ):
             await websocket.close(code=1008)
             return
         await websocket.accept()
         queue = await app.state.bus.subscribe()
         try:
-            await websocket.send_json(await app.state.orchestrator.get_graph())
+            await websocket.send_json(redact_secrets(await app.state.orchestrator.get_graph()))
             while True:
                 receive = asyncio.create_task(websocket.receive())
                 update = asyncio.create_task(queue.get())
@@ -2023,7 +3092,7 @@ def create_app(
                     if receive in done and receive.result()["type"] == "websocket.disconnect":
                         break
                     if update in done:
-                        await websocket.send_json(await app.state.orchestrator.get_graph())
+                        await websocket.send_json(redact_secrets(await app.state.orchestrator.get_graph()))
                 finally:
                     for pending in (receive, update):
                         if not pending.done():
@@ -2037,7 +3106,10 @@ def create_app(
 
     @app.websocket("/ws/graph")
     async def websocket_events(websocket: WebSocket):
-        if not _trusted_websocket_origin(websocket):
+        if (
+            not _verify_api_token(websocket, getattr(app.state, "api_auth_token", None))
+            or not _trusted_websocket_origin(websocket)
+        ):
             await websocket.close(code=1008)
             return
         await websocket.accept()
@@ -2054,8 +3126,13 @@ def create_app(
                         break
                     if update in done:
                         event = update.result()
-                        if "event_type" in event and "run_id" in event:
-                            await websocket.send_json(event)
+                        if ("event_type" in event and "run_id" in event) or event.get("type") in {
+                            "task_updated",
+                            "container_updated",
+                            "intake_updated",
+                            "file_changed",
+                        }:
+                            await websocket.send_json(redact_secrets(event))
                 finally:
                     for pending in (receive, update):
                         if not pending.done():
@@ -2074,6 +3151,34 @@ def create_app(
             "state_dir": str(getattr(app.state, "data_path", data_path)),
         }
 
+    registry_module = Path(__file__).resolve().parents[2] / "frontend/src/components/RegistryView.tsx"
+
+    @app.get("/registry", response_class=HTMLResponse)
+    async def registry_page():
+        return """<!doctype html><html lang="en"><meta charset="utf-8">
+            <meta name="viewport" content="width=device-width, initial-scale=1">
+            <title>Model registry · DAGGER</title>
+            <script type="module" src="/registry.js"></script>
+            <dagger-registry></dagger-registry></html>"""
+
+    @app.get("/registry.js", include_in_schema=False)
+    async def registry_script():
+        return FileResponse(registry_module, media_type="text/javascript")
+
+    _register_dynamic_routes(app)
+
+    app.include_router(
+        create_project_router(
+            lambda: app.state.db,
+            lambda: getattr(app.state, "dynamic_control_plane", None),
+            lambda ev: app.state.bus.publish(ev),
+            execute_project_ai,
+            schedule_semantic_review,
+            cancel_semantic_review_task,
+            execute_semantic_correction,
+        )
+    )
+
     # Serve the built UI from the same origin, so `dagger` needs no separate frontend server.
     # Mounted last: the API and WebSocket routes above take precedence.
     dist = paths.frontend_dist_dir()
@@ -2081,6 +3186,486 @@ def create_app(
         app.mount("/", StaticFiles(directory=dist, html=True), name="ui")
 
     return app
+
+
+class WorkspaceRequest(BaseModel):
+    path: str = Field(min_length=1)
+
+
+def create_standalone_app(project: str | Path | None = None, *, generator_factory=AgentGenerator) -> FastAPI:
+    """Route each HTTP request or entire WebSocket to one long-lived board."""
+    store = WorkspaceStore()
+
+    @asynccontextmanager
+    async def lifespan(service: FastAPI):
+        if project is not None or not store.read().active_id:
+            store.add(project or paths.resolve_project(), activate=True)
+        async with AsyncExitStack() as stack:
+            service.state.stack = stack
+            service.state.runtimes = {}
+            service.state.lock = asyncio.Lock()
+            yield
+
+    service = FastAPI(title="DAGGER workspaces", lifespan=lifespan)
+    service.state.api_auth_token = secrets.token_urlsafe(32)
+    _install_exception_handlers(service)
+
+    @service.middleware("http")
+    async def _standalone_security_middleware(request: Request, call_next):
+        host_header = request.headers.get("host", "")
+        if host_header and not _is_loopback_host(host_header):
+            return JSONResponse(status_code=403, content={"detail": "Forbidden: non-loopback Host header"})
+        if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
+            sec_fetch_site = request.headers.get("sec-fetch-site", "").strip().lower()
+            if sec_fetch_site == "cross-site":
+                return JSONResponse(status_code=403, content={"detail": "Forbidden: cross-site request blocked"})
+            origin = request.headers.get("origin", "").strip()
+            if origin and not _same_origin_url(request, origin):
+                return JSONResponse(status_code=403, content={"detail": "Forbidden: cross-origin request blocked"})
+            referer = request.headers.get("referer", "").strip()
+            if referer and not _same_origin_url(request, referer):
+                return JSONResponse(status_code=403, content={"detail": "Forbidden: cross-origin referer blocked"})
+            expected_token = getattr(service.state, "api_auth_token", None)
+            if not _verify_api_token(request, expected_token):
+                return JSONResponse(status_code=401, content={"detail": "Unauthorized: missing or invalid API token"})
+        if request.url.path.startswith("/api/") and request.url.path != "/api/auth/session":
+            expected_token = getattr(service.state, "api_auth_token", None)
+            if not _verify_api_token(request, expected_token):
+                return JSONResponse(status_code=401, content={"detail": "Unauthorized: missing or invalid API token"})
+        return await call_next(request)
+
+    @service.get("/api/auth/session")
+    async def standalone_auth_session(request: Request):
+        expected_token = getattr(service.state, "api_auth_token", None)
+        if not _verify_api_token(request, expected_token) and not _is_trusted_browser_bootstrap(request):
+            raise HTTPException(status_code=401, detail="Unauthorized: session bootstrap requires a same-origin browser fetch")
+        response = JSONResponse({"authenticated": True})
+        if expected_token:
+            response.set_cookie(
+                key="dagger_session",
+                value=expected_token,
+                httponly=True,
+                samesite="strict",
+                path="/",
+            )
+        return response
+
+    async def runtime(workspace: Workspace) -> FastAPI:
+        async with service.state.lock:
+            runtimes = service.state.runtimes
+            if workspace.id not in runtimes:
+                data = workspace.state_dir
+                child = create_app(
+                    data / "dagger.sqlite3", project=workspace.path, container_dir=data / "containers",
+                    generator_factory=generator_factory, include_bundled_containers=True,
+                )
+                child.state.api_auth_token = service.state.api_auth_token
+                await service.state.stack.enter_async_context(child.router.lifespan_context(child))
+                runtimes[workspace.id] = child
+            return runtimes[workspace.id]
+
+    @service.get("/api/workspaces")
+    async def list_workspaces():
+        return store.read()
+
+    @service.post("/api/workspaces", status_code=201)
+    async def add_workspace(request: WorkspaceRequest):
+        try:
+            candidate = Path(request.path).expanduser().resolve()
+            forbidden_exact = {Path("/"), Path.home().resolve()}
+            forbidden_roots = {Path("/etc"), Path("/root"), Path.home().resolve() / ".ssh"}
+            if (
+                not candidate.is_dir()
+                or candidate in forbidden_exact
+                or candidate in forbidden_roots
+                or any(candidate.is_relative_to(root) for root in forbidden_roots)
+                or ".dagger" in candidate.parts
+                or candidate.name == "credentials.env"
+            ):
+                raise HTTPException(status_code=422, detail="Workspace path is not an allowed directory")
+            return store.add(request.path)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    @service.post("/api/workspaces/{key}/switch")
+    async def switch_workspace(key: str):
+        try:
+            workspace = store.read().get(key)
+            workspace.validate_root()
+            await runtime(workspace)
+            return store.switch(key)
+        except KeyError as exc:
+            raise HTTPException(404, "Unknown workspace") from exc
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    async def dispatch(scope: Scope, receive: Receive, send: Send):
+        connection = HTTPConnection(scope)
+        key = connection.headers.get("x-dagger-workspace", connection.query_params.get("workspace"))
+        # The built UI uses root-relative API URLs. Pin same-origin requests to
+        # the tab's board even if another tab switches the service default.
+        if key is None and "referer" in connection.headers:
+            page = urlsplit(connection.headers["referer"])
+            if page.netloc == connection.headers.get("host") and page.scheme == scope["scheme"]:
+                key = parse_qs(page.query).get("workspace", [None])[0]
+        try:
+            workspace = store.read().get(key)
+            workspace.validate_root()
+        except (KeyError, ValueError):
+            if scope["type"] == "websocket":
+                await send({"type": "websocket.close", "code": 1008})
+            else:
+                await JSONResponse({"detail": "Workspace unavailable"}, 404)(scope, receive, send)
+            return
+        if (scope["type"] == "http" and scope["path"] == "/" and key is None
+                and scope["method"] == "GET" and (paths.frontend_dist_dir() / "index.html").is_file()):
+            from fastapi.responses import RedirectResponse
+
+            await RedirectResponse(f"/?workspace={workspace.id}")(scope, receive, send)
+            return
+        child = await runtime(workspace)
+        await child(scope, receive, send)
+
+    service.mount("/", dispatch)
+    return service
+
+
+def _register_dynamic_routes(app: FastAPI) -> None:
+    """Register Phase 3-9 /api/dynamic/* control plane routes."""
+    from datetime import datetime, timezone
+    from pydantic import ValidationError
+    from dagger.dynamic import (
+        CAPABILITY_DIMENSIONS,
+        AssignmentDecision,
+        AssignmentRequest,
+        AuthoritativeLease,
+        DynamicControlPlane,
+        ModelCapabilityProfile,
+        NoQualifiedModelError,
+        ProjectProviderPolicy,
+        RolePolicy,
+        SpendingLimitConfig,
+    )
+
+    async def _list_active_leases(cp: DynamicControlPlane) -> list[dict[str, Any]]:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        rows = await cp.db._read(
+            "SELECT data FROM authoritative_leases WHERE expires_at > ? ORDER BY acquired_at DESC",
+            (now_iso,),
+        )
+        return [AuthoritativeLease.model_validate_json(r[0]).model_dump(mode="json") for r in rows]
+
+    if not hasattr(app.state, "dynamic_control_plane"):
+        app.state.dynamic_control_plane = None
+    if not hasattr(app.state, "_dynamic_initialized"):
+        app.state._dynamic_initialized = False
+
+    async def _ensure_cp() -> DynamicControlPlane:
+        db: DatabaseManager = app.state.db
+        if app.state.dynamic_control_plane is None:
+            app.state.dynamic_control_plane = DynamicControlPlane(db)
+        if not app.state._dynamic_initialized:
+            await app.state.dynamic_control_plane.initialize()
+            app.state._dynamic_initialized = True
+        return app.state.dynamic_control_plane
+
+    @app.get("/api/dynamic/providers")
+    async def dynamic_list_providers():
+        cp = await _ensure_cp()
+        providers = await cp.db.list_dynamic_providers()
+        last_dt = max((p.updated_at for p in providers), default=None)
+        return {
+            "providers": [p.model_dump(mode="json") for p in providers],
+            "last_discovered_at": last_dt.isoformat() if last_dt else None,
+        }
+
+    @app.post("/api/dynamic/providers/discover")
+    async def dynamic_discover_providers():
+        cp = await _ensure_cp()
+        providers = await cp.discover_providers()
+        return {
+            "providers": [p.model_dump(mode="json") for p in providers],
+            "discovered_count": len(providers),
+        }
+
+    @app.get("/api/dynamic/capabilities")
+    async def dynamic_list_capabilities():
+        cp = await _ensure_cp()
+        profiles = await cp.capabilities.list_profiles()
+        return {
+            "dimensions": list(CAPABILITY_DIMENSIONS),
+            "profiles": [p.model_dump(mode="json") for p in profiles],
+        }
+
+    @app.put("/api/dynamic/capabilities/{profile_key:path}")
+    @app.patch("/api/dynamic/capabilities/{profile_key:path}")
+    async def dynamic_update_capability(profile_key: str, payload: dict[str, Any]):
+        cp = await _ensure_cp()
+        existing = await cp.db.get_capability_profile(profile_key)
+        if existing is None:
+            raise HTTPException(status_code=404, detail=f"Profile not found: {profile_key}")
+        merged = existing.model_dump()
+        merged.update(payload)
+        merged["profile_key"] = profile_key
+        updated = await cp.capabilities.upsert_profile(ModelCapabilityProfile.model_validate(merged))
+        return {"profile": updated.model_dump(mode="json")}
+
+    @app.get("/api/dynamic/resources")
+    async def dynamic_get_resources(project_id: str | None = None):
+        cp = await _ensure_cp()
+        overview = await cp.resources.get_resource_overview(project_id=project_id)
+        return overview.model_dump(mode="json")
+
+    @app.put("/api/dynamic/resources/limits")
+    async def dynamic_update_spending_limit(payload: dict[str, Any]):
+        cp = await _ensure_cp()
+        limit = await cp.db.upsert_spending_limit(SpendingLimitConfig.model_validate(payload))
+        return {"limit": limit.model_dump(mode="json")}
+
+    @app.get("/api/dynamic/assignments")
+    async def dynamic_list_assignments(
+        project_id: str | None = None, run_id: str | None = None, limit: int = 50
+    ):
+        cp = await _ensure_cp()
+        if run_id is not None:
+            decisions = (await cp.db.list_assignment_decisions(run_id))[:limit]
+        else:
+            rows = await cp.db._read(
+                "SELECT data FROM assignment_decisions ORDER BY decided_at DESC LIMIT ?",
+                (limit,),
+            )
+            decisions = [AssignmentDecision.model_validate_json(r[0]) for r in rows]
+        leases = await _list_active_leases(cp)
+        policies = await cp.db.list_role_policies()
+        proj_policy = await cp.db.get_project_provider_policy(project_id) if project_id else None
+        return {
+            "decisions": [d.model_dump(mode="json") for d in decisions],
+            "active_leases": leases,
+            "policies": [p.model_dump(mode="json") for p in policies],
+            "project_policy": proj_policy.model_dump(mode="json") if proj_policy else None,
+        }
+
+    @app.post("/api/dynamic/assignments/evaluate")
+    async def dynamic_evaluate_assignment(payload: dict[str, Any]):
+        cp = await _ensure_cp()
+        try:
+            req = AssignmentRequest.model_validate(payload)
+            decision = await cp.assign_role(req)
+        except ValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except NoQualifiedModelError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {"decision": decision.model_dump(mode="json")}
+
+    @app.post("/api/dynamic/assignments/reassign")
+    async def dynamic_manual_reassign(payload: dict[str, Any]):
+        cp = await _ensure_cp()
+        task_id = payload.get("task_id")
+        role = payload.get("role")
+        if not task_id or not role:
+            raise HTTPException(status_code=422, detail="task_id and role are required")
+        target_provider_id = payload.get("target_provider_id") or payload.get("target_provider")
+        target_model_id = payload.get("target_model_id") or payload.get("target_model")
+        project_id = str(payload.get("project_id", "default"))
+        run_id = str(payload.get("run_id", "manual"))
+        if not target_provider_id or not target_model_id:
+            try:
+                req = AssignmentRequest(
+                    project_id=project_id,
+                    run_id=run_id,
+                    task_id=str(task_id),
+                    role=str(role),
+                    responsibility=str(payload.get("responsibility") or ""),
+                )
+                decision = await cp.assign_role(req)
+            except NoQualifiedModelError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            return {"decision": decision.model_dump(mode="json"), "failover": None}
+
+        from dagger.dynamic.resource_manager import ResourceConstraintError
+
+        try:
+            decision, failover = await cp.manual_reassign(
+                task_id=str(task_id),
+                role=str(role),
+                target_provider_id=str(target_provider_id),
+                target_model_id=str(target_model_id),
+                project_id=project_id,
+                run_id=run_id,
+                reason=str(payload.get("reason", "Manual operator reassignment")),
+                operator=str(payload.get("operator", "user")),
+                responsibility=str(payload.get("responsibility") or ""),
+            )
+        except ResourceConstraintError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        return {
+            "decision": decision.model_dump(mode="json"),
+            "failover": failover.model_dump(mode="json") if failover else None,
+        }
+
+    @app.get("/api/dynamic/policies")
+    async def dynamic_get_policies(project_id: str | None = None):
+        cp = await _ensure_cp()
+        role_policies = await cp.db.list_role_policies()
+        proj_policy = await cp.db.get_project_provider_policy(project_id) if project_id else None
+        return {
+            "role_policies": [p.model_dump(mode="json") for p in role_policies],
+            "project_policy": proj_policy.model_dump(mode="json") if proj_policy else None,
+            "scheduling_strategies": [
+                "subscription_first",
+                "local_first",
+                "quality_first",
+                "balanced",
+                "cost_minimization",
+                "latency_first",
+            ],
+        }
+
+    @app.put("/api/dynamic/policies/role/{role}")
+    async def dynamic_upsert_role_policy(role: str, payload: dict[str, Any]):
+        cp = await _ensure_cp()
+        existing = await cp.db.get_role_policy(role)
+        data = existing.model_dump() if existing else {}
+        data.update(payload)
+        data["role"] = role
+        try:
+            policy = await cp.db.upsert_role_policy(RolePolicy.model_validate(data))
+        except ValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {"policy": policy.model_dump(mode="json")}
+
+    @app.put("/api/dynamic/policies/project/{project_id}")
+    async def dynamic_upsert_project_policy(
+        project_id: str, payload: dict[str, Any], request: Request
+    ):
+        cp = await _ensure_cp()
+        identity_store = getattr(request.app.state, "identity_store", None)
+        principal = getattr(request.state, "principal", None)
+        if project_id == "default":
+            authorized = bool(
+                principal is not None
+                and principal.kind == "human"
+                and principal.instance_owner
+            )
+        else:
+            authorized = bool(
+                identity_store is not None
+                and await identity_store.authorize(principal, project_id, "governance")
+            )
+        if not authorized:
+            raise HTTPException(
+                status_code=403,
+                detail="Project Owner or Administrator authority is required to change provider policy",
+            )
+        if payload.get("paid_consumption_authorized") is True:
+            if project_id == "default":
+                paid_authorized = bool(
+                    principal is not None
+                    and principal.kind == "human"
+                    and principal.instance_owner
+                )
+            else:
+                paid_authorized = bool(
+                    identity_store is not None
+                    and await identity_store.authorize(
+                        principal, project_id, "financial_authorization"
+                    )
+                )
+            if not paid_authorized:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Only the Project Owner may authorize metered consumption",
+                )
+        existing = await cp.db.get_project_provider_policy(project_id)
+        data = existing.model_dump() if existing else {}
+        data.update(payload)
+        data["project_id"] = project_id
+        raw_allowed_providers = data.get("allowed_providers") or []
+        if not isinstance(raw_allowed_providers, list) or any(
+            not isinstance(provider_id, str) or not provider_id.strip()
+            for provider_id in raw_allowed_providers
+        ):
+            raise HTTPException(
+                status_code=422, detail="allowed_providers must be a list of provider IDs"
+            )
+        requested_providers = set(raw_allowed_providers)
+        if requested_providers:
+            available_providers = {
+                provider.provider_id: provider
+                for provider in await cp.db.list_dynamic_providers()
+            }
+            invalid_providers = [
+                provider_id
+                for provider_id in requested_providers
+                if provider_id not in available_providers
+                or available_providers[provider_id].category
+                not in {"subscription_cli", "local_inference"}
+                or available_providers[provider_id].cost_tier
+                not in {"flat_subscription", "local_free"}
+            ]
+            if invalid_providers:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"Unsupported or unavailable provider selections: {sorted(invalid_providers)}",
+                )
+        if data.get("execution_trust_confirmed") and not requested_providers:
+            raise HTTPException(
+                status_code=422,
+                detail="Select at least one provider before confirming local execution trust",
+            )
+        if data.get("paid_reason"):
+            data["paid_reason"] = redact_secrets(str(data["paid_reason"]))
+        if data.get("paid_consumption_authorized"):
+            tiers = list(data.get("allowed_cost_tiers") or ["flat_subscription", "local_free"])
+            if "metered_api" not in tiers:
+                tiers.append("metered_api")
+            data["allowed_cost_tiers"] = tiers
+        elif "paid_consumption_authorized" in payload and not data.get("paid_consumption_authorized"):
+            tiers = list(data.get("allowed_cost_tiers") or ["flat_subscription", "local_free"])
+            data["allowed_cost_tiers"] = [t for t in tiers if t != "metered_api"]
+        try:
+            policy = await cp.db.upsert_project_provider_policy(ProjectProviderPolicy.model_validate(data))
+        except ValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        await cp.governance.record_audit_event(
+            action="project_policy_updated",
+            actor=principal.principal_id,
+            project_id=project_id,
+            details={
+                "paid_consumption_authorized": policy.paid_consumption_authorized,
+                "allowed_providers": policy.allowed_providers,
+                "execution_trust_confirmed": policy.execution_trust_confirmed,
+            },
+        )
+        return {"policy": policy.model_dump(mode="json")}
+
+    @app.get("/api/dynamic/analytics")
+    async def dynamic_get_analytics(role: str | None = None, provider_id: str | None = None):
+        cp = await _ensure_cp()
+        summaries = await cp.analytics.get_historical_performance(role=role, provider_id=provider_id)
+        comparisons = await cp.analytics.compare_models(role=role or "developer")
+        return {
+            "summaries": [s.model_dump(mode="json") for s in summaries],
+            "comparisons": comparisons,
+        }
+
+    @app.get("/api/dynamic/failovers")
+    async def dynamic_get_failovers(
+        run_id: str | None = None, task_id: str | None = None, limit: int = 50
+    ):
+        cp = await _ensure_cp()
+        events = await cp.failover.list_failover_history(run_id=run_id, task_id=task_id, limit=limit)
+        leases = await _list_active_leases(cp)
+        return {
+            "events": [e.model_dump(mode="json") for e in events],
+            "leases": leases,
+        }
+
+    @app.get("/api/dynamic/audit")
+    async def dynamic_get_audit(project_id: str | None = None, limit: int = 100):
+        cp = await _ensure_cp()
+        events = await cp.governance.list_audit_events(project_id=project_id, limit=limit)
+        return {"events": [e.model_dump(mode="json") for e in events]}
 
 
 app = create_app()

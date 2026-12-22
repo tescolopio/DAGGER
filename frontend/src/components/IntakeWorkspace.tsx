@@ -90,6 +90,8 @@ export default function IntakeWorkspace({
 
   const [selectedProviderId, setSelectedProviderId] = useState<string>('');
   const [selectedModel, setSelectedModel] = useState<string>('');
+  const [selectionMode, setSelectionMode] = useState<'AUTOMATIC' | 'PROVIDER_PREFERENCE' | 'MANUAL'>('AUTOMATIC');
+  const [allowFallback, setAllowFallback] = useState(false);
   const [customModelMode, setCustomModelMode] = useState(false);
   const [customModelInput, setCustomModelInput] = useState('');
   const [grillMode, setGrillMode] = useState(true);
@@ -160,6 +162,8 @@ export default function IntakeWorkspace({
         setSelectedModel(detail.thread.model);
         setCustomModelMode(false);
       }
+      setSelectionMode(detail.thread.selection_mode ?? 'AUTOMATIC');
+      setAllowFallback(Boolean(detail.thread.allow_fallback));
       setGrillMode(detail.thread.grill_mode);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load conversation.');
@@ -199,6 +203,8 @@ export default function IntakeWorkspace({
           title: 'New Intake Session',
           provider_id: defProv || null,
           model: defModel || null,
+          selection_mode: 'AUTOMATIC',
+          allow_fallback: false,
           grill_mode: true,
         });
         list = [created];
@@ -255,6 +261,8 @@ export default function IntakeWorkspace({
         title: 'New Intake Session',
         provider_id: selectedProviderId || null,
         model: effectiveModel || null,
+        selection_mode: selectionMode,
+        allow_fallback: allowFallback,
         grill_mode: grillMode,
       });
       setThreads(prev => [created, ...prev]);
@@ -285,6 +293,34 @@ export default function IntakeWorkspace({
         setThreads(prev => prev.map(t => (t.thread_id === updated.thread_id ? updated : t)));
       } catch {
         // Non-fatal
+      }
+    }
+  };
+
+  const handleSelectionModeChange = async (nextMode: typeof selectionMode) => {
+    setSelectionMode(nextMode);
+    if (activeThreadId) {
+      try {
+        const updated = await api.updateIntakeThread(activeThreadId, {
+          selection_mode: nextMode,
+        });
+        setThreads(prev => prev.map(t => (t.thread_id === updated.thread_id ? updated : t)));
+      } catch {
+        setError('Could not update the assignment selection mode.');
+      }
+    }
+  };
+
+  const handleFallbackChange = async (enabled: boolean) => {
+    setAllowFallback(enabled);
+    if (activeThreadId) {
+      try {
+        const updated = await api.updateIntakeThread(activeThreadId, {
+          allow_fallback: enabled,
+        });
+        setThreads(prev => prev.map(t => (t.thread_id === updated.thread_id ? updated : t)));
+      } catch {
+        setError('Could not update the provider fallback setting.');
       }
     }
   };
@@ -397,6 +433,8 @@ export default function IntakeWorkspace({
           title: text.slice(0, 48) || 'New Intake Session',
           provider_id: selectedProviderId || null,
           model: effectiveModel || null,
+          selection_mode: selectionMode,
+          allow_fallback: allowFallback,
           grill_mode: grillMode,
         });
         setThreads(prev => [created, ...prev]);
@@ -419,6 +457,8 @@ export default function IntakeWorkspace({
         content: text,
         provider_id: selectedProviderId || null,
         model: effectiveModel || null,
+        selection_mode: selectionMode,
+        allow_fallback: allowFallback,
         grill_mode: grillMode,
         attachments: currentAttachments,
       });
@@ -495,6 +535,8 @@ export default function IntakeWorkspace({
         content: extraText,
         provider_id: selectedProviderId || null,
         model: effectiveModel || null,
+        selection_mode: selectionMode,
+        allow_fallback: allowFallback,
         grill_mode: grillMode,
         attachments: currentAttachments,
         question_answers: questionAnswers,
@@ -601,11 +643,21 @@ export default function IntakeWorkspace({
 
             <div className="intake-model-controls">
               <select
+                aria-label="Assignment selection mode"
+                className="intake-select"
+                value={selectionMode}
+                onChange={event => void handleSelectionModeChange(event.target.value as typeof selectionMode)}
+              >
+                <option value="AUTOMATIC">Automatic</option>
+                <option value="PROVIDER_PREFERENCE">Provider preference</option>
+                <option value="MANUAL">Manual provider and model</option>
+              </select>
+              <select
                 aria-label="Select provider"
                 className="intake-select"
                 value={selectedProviderId}
                 onChange={e => void handleProviderChange(e.target.value)}
-                disabled={activeProviders.length === 0}
+                disabled={selectionMode === 'AUTOMATIC' || activeProviders.length === 0}
               >
                 {activeProviders.length === 0 ? (
                   <option value="">No active providers</option>
@@ -624,7 +676,7 @@ export default function IntakeWorkspace({
                   className="intake-select"
                   value={selectedModel}
                   onChange={e => void handleModelChange(e.target.value)}
-                  disabled={activeProviders.length === 0}
+                  disabled={selectionMode !== 'MANUAL' || activeProviders.length === 0}
                 >
                   {availableModels.map(m => (
                     <option key={m.model_id} value={m.model_id}>
@@ -661,6 +713,16 @@ export default function IntakeWorkspace({
                     <X size={13} />
                   </button>
                 </div>
+              )}
+              {selectionMode !== 'AUTOMATIC' && (
+                <label className="intake-fallback-option">
+                  <input
+                    type="checkbox"
+                    checked={allowFallback}
+                    onChange={event => void handleFallbackChange(event.target.checked)}
+                  />
+                  Allow provider/model fallback
+                </label>
               )}
 
               <button
@@ -731,6 +793,14 @@ export default function IntakeWorkspace({
               const uncommitted = msg.proposed_tasks.filter(p => !p.added_task_id);
               const selectedCount = uncommitted.filter(p => selectedProposals[p.proposal_id]).length;
               const allUncommittedSelected = uncommitted.length > 0 && selectedCount === uncommitted.length;
+              const provenance = msg.assignment_provenance ?? {};
+              const assignmentDetails = [
+                typeof provenance.selection_mode === 'string' ? provenance.selection_mode : null,
+                `developer: ${typeof provenance.model_developer === 'string' ? provenance.model_developer : 'unknown'}`,
+                `version: ${typeof provenance.model_version === 'string' ? provenance.model_version : 'unknown'}`,
+                `config: ${typeof provenance.execution_config === 'string' ? provenance.execution_config : 'unknown'}`,
+                `pool: ${typeof provenance.resource_pool_id === 'string' ? provenance.resource_pool_id : 'unknown'}`,
+              ].filter(Boolean);
 
               return (
                 <div key={msg.message_id} className={`intake-msg intake-msg-${msg.role}`}>
@@ -741,6 +811,14 @@ export default function IntakeWorkspace({
                     {(msg.provider_id || msg.model) && (
                       <span className="intake-meta-pill">
                         {[msg.provider_id, msg.model].filter(Boolean).join(' · ')}
+                      </span>
+                    )}
+                    {assignmentDetails.length > 0 && (
+                      <span
+                        className="intake-meta-pill"
+                        title={typeof provenance.assignment_rationale === 'string' ? provenance.assignment_rationale : undefined}
+                      >
+                        {assignmentDetails.join(' · ')}
                       </span>
                     )}
                     {typeof msg.readiness_score === 'number' && (

@@ -16,6 +16,7 @@ from uuid import uuid4
 class DaggerState(TypedDict, total=False):
     run_id: str
     kanban_id: str
+    project_id: str
     goal: str
     milestones: list[dict[str, Any]]
     dependencies: dict[str, list[str]]
@@ -58,7 +59,9 @@ def build_graph(
         milestones = plan["milestones"]
         dependencies = plan.get("dependencies", {})
         await notify(state, "pm_plan_node", "EDGE_TRAVERSED", {"milestones": milestones, "dependencies": dependencies})
-        return {"milestones": milestones, "dependencies": dependencies, "attempts": {}, "audits": {},
+        return {"milestones": milestones, "dependencies": dependencies,
+                "project_id": plan.get("project_id") or state.get("project_id"),
+                "attempts": {}, "audits": {},
                 "status": "Running"}
 
     def initialize_node(state: DaggerState) -> dict:
@@ -97,7 +100,8 @@ def build_graph(
                 return "final_audit_node"
             return "human_review_gate"
         return [Send("container_worker_node", {
-            "task": task, "run_id": state["run_id"], "kanban_id": state["kanban_id"]
+            "task": task, "run_id": state["run_id"], "kanban_id": state["kanban_id"],
+            "project_id": state.get("project_id"),
         }) for task in state["dispatch"]]
 
     async def container_worker_node(state: dict) -> dict:

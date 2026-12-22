@@ -6,7 +6,6 @@ import asyncio
 import inspect
 import json
 import os
-import shutil
 import tempfile
 import time
 from datetime import datetime, timezone
@@ -16,7 +15,7 @@ from typing import Any
 import aiosqlite
 from pydantic import Field
 
-from dagger import mcp, skills
+from dagger import mcp, paths, skills
 from dagger.agents.generator import AgentGenerator, match_available_model
 from dagger.bus import MessageBus
 from dagger.db import DatabaseManager
@@ -27,6 +26,7 @@ from dagger.providers.discovery import (
     discover_provider_models,
     has_copilot_local_auth,
 )
+from dagger.providers.executables import resolve_cli_executable
 from dagger.schema import AgentContainer, AvailableModel, StrictModel
 from dagger.vault import get_vault_credential
 
@@ -216,7 +216,7 @@ async def _assess_providers(db: DatabaseManager, live_probes: bool) -> list[Prov
     for provider in _MONITORED_PROVIDERS:
         cap = cap_by_provider.get(provider)
         if provider in _CLI_BINARIES:
-            binary_available = shutil.which(_CLI_BINARIES[provider]) is not None
+            binary_available = resolve_cli_executable(provider) is not None
         else:
             binary_available = groq_configured or dagger_api_configured
 
@@ -273,7 +273,7 @@ async def _assess_providers(db: DatabaseManager, live_probes: bool) -> list[Prov
         if live_probes:
             if not binary_available and provider in _CLI_BINARIES:
                 probe_status = "missing_binary"
-                error = f"Binary '{_CLI_BINARIES[provider]}' not found in PATH"
+                error = f"Executable '{_CLI_BINARIES[provider]}' not found"
             elif not auth_ok:
                 probe_status = "auth_expired"
                 error = f"Provider '{provider}' is not authenticated"
@@ -597,7 +597,7 @@ async def _assess_invariants(workspace: Path, db: DatabaseManager) -> list[Invar
     )
 
     # 7. SkillForge integrity
-    sf_dir = workspace / "external" / "SkillForge"
+    sf_dir = paths.install_root() / "external" / "SkillForge"
     sf_ok = sf_dir.is_dir() and (sf_dir / "skills").is_dir() and (sf_dir / "tools" / "validate_skills.py").is_file()
     invariants.append(
         InvariantDiagnostic(

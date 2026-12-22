@@ -19,5 +19,5 @@ cost_tier: flat_subscription
 max_concurrency: 2
 base_url: null
 api_key_env: null
-active: false
+active: true
 use_token_auth: false

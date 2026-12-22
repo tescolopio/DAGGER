@@ -16,6 +16,7 @@ import httpx
 from pydantic import Field, field_validator
 
 from dagger.providers.cli_runners import AgyCliRunner
+from dagger.providers.executables import add_executable_directory, resolve_cli_executable
 from dagger.schema import AvailableModel, DiscoveryStatusValue, StrictModel
 from dagger.vault import get_base_url, get_vault_credential, validate_base_url
 
@@ -34,13 +35,20 @@ DEFAULT_LOCAL_BASE_URL = "http://127.0.0.1:8080/v1"
 
 CLI_PROBE_STRIPPED_ENV: tuple[str, ...] = (
     "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_BASE_URL",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
     "OPENAI_API_KEY",
     "GEMINI_API_KEY",
     "GOOGLE_API_KEY",
+    "GOOGLE_GENAI_USE_VERTEXAI",
     "GITHUB_TOKEN",
     "GH_TOKEN",
     "GROQ_API_KEY",
     "TAVILY_API_KEY",
+    "OPENROUTER_API_KEY",
     "DAGGER_API_KEY",
     "DAGGER_API_BASE_URL",
     "DAGGER_LOCAL_API_KEY",
@@ -253,6 +261,7 @@ async def _run_cli_probe(
 ) -> tuple[bool, int | None, str, str]:
     """Execute a non-destructive CLI probe with sanitized env and bounded timeout."""
     env = _sanitized_cli_env()
+    add_executable_directory(env, args[0])
     try:
         process = await asyncio.create_subprocess_exec(
             *args,
@@ -298,19 +307,20 @@ def is_auth_output_healthy(auth_ok: bool, output: str) -> bool:
 
 
 def has_gemini_subscription_auth() -> bool:
-    """Return True only when Gemini CLI has subscription OAuth/GCA/Vertex auth.
+    """Return True only for subscription OAuth/GCA, never Vertex or API-key auth.
 
     Never treats metered GEMINI_API_KEY / GOOGLE_API_KEY as valid Gemini CLI auth
     because GeminiCliRunner strips metered API keys from its subprocess environment.
     """
-    for flag in ("GOOGLE_GENAI_USE_GCA", "GOOGLE_GENAI_USE_VERTEXAI"):
-        val = os.environ.get(flag, "").strip().lower()
-        if val and val not in {"false", "0", "no"}:
-            return True
+    vertex = os.environ.get("GOOGLE_GENAI_USE_VERTEXAI", "").strip().lower()
+    if vertex and vertex not in {"false", "0", "no"}:
+        return False
+    gca = os.environ.get("GOOGLE_GENAI_USE_GCA", "").strip().lower()
+    gca_enabled = bool(gca and gca not in {"false", "0", "no"})
     gemini_dir = Path.home() / ".gemini"
     settings_path = gemini_dir / "settings.json"
     if not settings_path.is_file():
-        return False
+        return gca_enabled
     try:
         settings = json.loads(settings_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -323,13 +333,13 @@ def has_gemini_subscription_auth() -> bool:
         auth.get("selectedType") if isinstance(auth, dict) else None
     )
     if not isinstance(selected, str) or not selected.strip():
-        return False
+        return gca_enabled
     selected_norm = selected.strip().lower()
-    if selected_norm in {"gemini-api-key", "api-key", "api_key"}:
-        return False
     if selected_norm == "oauth-personal":
         return (gemini_dir / "oauth_creds.json").is_file()
-    return True
+    if selected_norm == "gca":
+        return gca_enabled
+    return False
 
 
 def has_copilot_local_auth() -> bool:
@@ -615,13 +625,19 @@ def _extract_version(stdout: str, stderr: str) -> str | None:
     return combined.splitlines()[0][:200]
 
 
+def _missing_cli_detail(provider: str) -> str:
+    if f"DAGGER_{provider.upper()}_EXECUTABLE" in os.environ:
+        return f"Configured {provider} executable is invalid or not executable"
+    return f"{provider} executable was not found"
+
+
 async def _discover_agy(timeout: float, now: datetime) -> DiscoveryResult:
-    executable = shutil.which("agy")
+    executable = resolve_cli_executable("agy")
     if not executable:
         return DiscoveryResult(
             provider_id="agy",
             status="missing_binary",
-            detail="agy binary not found in PATH",
+            detail=_missing_cli_detail("agy"),
             models=[],
             discovery_status="unverified",
             checked_at=now,
@@ -633,6 +649,7 @@ async def _discover_agy(timeout: float, now: datetime) -> DiscoveryResult:
     combined = "\n".join(part for part in (m_out, m_err) if part).strip()
     parsed = parse_agy_models_output(m_out, checked_at=now) if models_ok else []
     if models_ok and parsed:
+        AgyCliRunner.live_model_ids = frozenset(model.model_id for model in parsed)
         return DiscoveryResult(
             provider_id="agy",
             status="authenticated",
@@ -707,12 +724,12 @@ async def _discover_agy(timeout: float, now: datetime) -> DiscoveryResult:
 
 
 async def _discover_gemini(timeout: float, now: datetime) -> DiscoveryResult:
-    executable = shutil.which("gemini")
+    executable = resolve_cli_executable("gemini")
     if not executable:
         return DiscoveryResult(
             provider_id="gemini",
             status="missing_binary",
-            detail="gemini binary not found in PATH",
+            detail=_missing_cli_detail("gemini"),
             models=[],
             discovery_status="unverified",
             checked_at=now,
@@ -762,12 +779,12 @@ async def _discover_gemini(timeout: float, now: datetime) -> DiscoveryResult:
 
 
 async def _discover_copilot(timeout: float, now: datetime) -> DiscoveryResult:
-    executable = shutil.which("copilot")
+    executable = resolve_cli_executable("copilot")
     if not executable:
         return DiscoveryResult(
             provider_id="copilot",
             status="missing_binary",
-            detail="copilot binary not found in PATH",
+            detail=_missing_cli_detail("copilot"),
             models=[],
             discovery_status="unverified",
             checked_at=now,
@@ -814,7 +831,86 @@ async def _discover_copilot(timeout: float, now: datetime) -> DiscoveryResult:
     )
 
 
-async def _discover_curated_cli(
+async def _claude_catalog(executable: str, timeout: float) -> Any:
+    """Initialize the SDK stream without a user turn or any tools."""
+    try:
+        process = await asyncio.create_subprocess_exec(
+            executable, "-p", "--input-format", "stream-json", "--output-format",
+            "stream-json", "--verbose", "--no-session-persistence",
+            "--strict-mcp-config", "--tools", "", "--setting-sources", "user",
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL, env=_sanitized_cli_env(), limit=1024 * 1024,
+        )
+    except OSError:
+        return None
+
+    try:
+        # Closing stdin before initialization completes can discard the response.
+        assert process.stdin and process.stdout
+        async with asyncio.timeout(timeout):
+            process.stdin.write(
+                b'{"type":"control_request","request_id":"catalog","request":{"subtype":"initialize"}}\n'
+            )
+            await process.stdin.drain()
+            while line := await process.stdout.readline():
+                try:
+                    event = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(event, dict) or event.get("type") != "control_response":
+                    continue
+                response = event.get("response")
+                if isinstance(response, dict) and response.get("request_id") == "catalog":
+                    return response.get("response")
+    except (TimeoutError, OSError, ValueError):
+        return None
+    finally:
+        if process.returncode is None:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+        await process.communicate()
+    return None
+
+
+async def _subscription_catalog(
+    provider: str, executable: str, timeout: float, now: datetime
+) -> list[AvailableModel]:
+    if provider == "codex":
+        ok, _, output, _ = await _run_cli_probe(executable, "debug", "models", timeout=timeout)
+        if not ok:
+            return []
+        try:
+            payload = json.loads(output)
+        except json.JSONDecodeError:
+            return []
+    else:
+        payload = await _claude_catalog(executable, timeout)
+
+    rows = payload.get("models") if isinstance(payload, dict) else None
+    if not isinstance(rows, list):
+        return []
+    models: dict[str, AvailableModel] = {}
+    for row in rows:
+        if not isinstance(row, dict) or row.get("visibility", "list") != "list":
+            continue
+        key = row.get("slug" if provider == "codex" else "value")
+        if not isinstance(key, str) or not key.strip() or key.strip() in models:
+            continue
+        key = key.strip()
+        label = row.get("display_name") or row.get("displayName")
+        context = row.get("context_window")
+        models[key] = AvailableModel(
+            provider_id=provider, model_id=key,
+            display_name=label if isinstance(label, str) and label.strip() else key,
+            context_window=context if type(context) is int and context > 0 else 0,
+            discovery_source="live", last_checked=now,
+        )
+    return list(models.values())
+
+
+async def _discover_subscription_cli(
     provider_id: str,
     binary: str,
     auth_args: tuple[str, ...],
@@ -822,7 +918,7 @@ async def _discover_curated_cli(
     timeout: float,
     now: datetime,
 ) -> DiscoveryResult:
-    executable = shutil.which(binary)
+    executable = resolve_cli_executable(binary)
     if not executable:
         models = _build_static_models(
             provider_id,
@@ -834,7 +930,7 @@ async def _discover_curated_cli(
         return DiscoveryResult(
             provider_id=provider_id,
             status="missing_binary",
-            detail=f"{binary} binary not found in PATH",
+            detail=_missing_cli_detail(binary),
             models=models,
             discovery_status="unverified",
             checked_at=now,
@@ -844,7 +940,8 @@ async def _discover_curated_cli(
     auth_ok, _, a_out, a_err = await _run_cli_probe(executable, *auth_args, timeout=timeout)
     combined = "\n".join(part for part in (a_out, a_err) if part).strip()
     is_authed = version_ok and is_auth_output_healthy(auth_ok, combined)
-    models = _build_static_models(
+    live = await _subscription_catalog(provider_id, executable, timeout, now) if is_authed else []
+    models = live or _build_static_models(
         provider_id,
         curated_specs,
         available=is_authed,
@@ -856,7 +953,7 @@ async def _discover_curated_cli(
         status="authenticated" if is_authed else "unauthenticated",
         detail=f"Found at {executable}" if is_authed else f"{binary} found at {executable}, but not authenticated",
         models=models,
-        discovery_status="ok" if is_authed else "unverified",
+        discovery_status="ok" if live else ("fallback" if is_authed else "unverified"),
         version=version,
         checked_at=now,
     )
@@ -1299,7 +1396,7 @@ async def discover_provider_models(
     if pid == "copilot":
         return await _discover_copilot(timeout=timeout if timeout is not None else 5.0, now=now)
     if pid == "claude":
-        return await _discover_curated_cli(
+        return await _discover_subscription_cli(
             "claude",
             "claude",
             ("auth", "status"),
@@ -1308,7 +1405,7 @@ async def discover_provider_models(
             now=now,
         )
     if pid == "codex":
-        return await _discover_curated_cli(
+        return await _discover_subscription_cli(
             "codex",
             "codex",
             ("login", "status"),

@@ -311,7 +311,7 @@ def test_agy_cli_runner_arguments_and_parse():
     from dagger.schema import AgentContainer
 
     runner = AgyCliRunner()
-    container = AgentContainer(name="fast_auditor_agy", role="fast_auditor", provider="agy", model="gemini-4-hydrogen")
+    container = AgentContainer(name="fast_auditor_agy", role="fast_auditor", provider="agy", model="gemini-4-hydrogen", allowed_tools=["read", "write"])
     args = runner.arguments(container, "audit this", None)
     assert args[0:2] == ["agy", "-p"]
     assert args[2].startswith("[HEADLESS DIRECTIVE]")
@@ -513,7 +513,7 @@ async def test_api_get_task_logs_replay_and_404(tmp_path):
     from dagger.schema import KanbanTask
 
     app = create_app(db_path=tmp_path / "api.db", container_dir=tmp_path / "containers")
-    with TestClient(app) as client:
+    with TestClient(app, headers={"X-Dagger-Token": app.state.api_auth_token}) as client:
         assert client.get("/api/tasks/missing/logs").status_code == 404
 
         task = KanbanTask(task_id="t1", title="T1", description="D1", run_id="r1")

@@ -1,0 +1,83 @@
+"""Dynamic Agent Orchestration & Resource Management package."""
+
+from .analytics import PerformanceAnalytics
+from .assignment_engine import DynamicAssignmentEngine, NoQualifiedModelError
+from .capability_registry import ModelCapabilityRegistry
+from .control_plane import DynamicControlPlane
+from .failover import FailoverCoordinator
+from .governance import GovernanceGuard, redact_secrets
+from .provider_discovery import ProviderRegistry
+from .resource_manager import ResourceManager
+from .models import (
+    CAPABILITY_DIMENSIONS,
+    LEGACY_ROLE_ALIASES,
+    STANDARD_ROLES,
+    AllowancePool,
+    AssignmentDecision,
+    AssignmentOutcomeRecord,
+    AssignmentRequest,
+    AuthStatus,
+    AuthoritativeLease,
+    ConsumptionForecast,
+    DataConfidence,
+    DiscoveredModel,
+    ExecutionCheckpoint,
+    FactorScore,
+    FailoverEvent,
+    FailoverReason,
+    GovernanceAuditEvent,
+    ModelCapabilityProfile,
+    PerformanceSummary,
+    ProjectProviderPolicy,
+    ProviderCategory,
+    ProviderDescriptor,
+    ProviderHealthSnapshot,
+    ResourceExhaustionWarning,
+    ResourceOverview,
+    ResourceReservation,
+    RolePolicy,
+    SchedulingStrategy,
+    SpendingLimitConfig,
+)
+
+__all__ = [
+    "CAPABILITY_DIMENSIONS",
+    "LEGACY_ROLE_ALIASES",
+    "STANDARD_ROLES",
+    "AllowancePool",
+    "AssignmentDecision",
+    "AssignmentOutcomeRecord",
+    "AssignmentRequest",
+    "AuthStatus",
+    "AuthoritativeLease",
+    "ConsumptionForecast",
+    "DataConfidence",
+    "DiscoveredModel",
+    "DynamicAssignmentEngine",
+    "DynamicControlPlane",
+    "ExecutionCheckpoint",
+    "FactorScore",
+    "FailoverCoordinator",
+    "FailoverEvent",
+    "FailoverReason",
+    "GovernanceAuditEvent",
+    "GovernanceGuard",
+    "ModelCapabilityProfile",
+    "ModelCapabilityRegistry",
+    "NoQualifiedModelError",
+    "PerformanceAnalytics",
+    "PerformanceSummary",
+    "ProjectProviderPolicy",
+    "ProviderCategory",
+    "ProviderDescriptor",
+    "ProviderHealthSnapshot",
+    "ProviderRegistry",
+    "ResourceExhaustionWarning",
+    "ResourceManager",
+    "ResourceOverview",
+    "ResourceReservation",
+    "RolePolicy",
+    "SchedulingStrategy",
+    "SpendingLimitConfig",
+    "redact_secrets",
+]

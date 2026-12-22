@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
@@ -26,7 +27,7 @@ class FakeRegistry:
     def __init__(self, runner) -> None:
         self.runner = runner
 
-    async def run(self, container: AgentContainer, envelope) -> object:
+    async def run(self, container: AgentContainer, envelope, **kwargs: Any) -> object:
         text = await self.runner(container, envelope.prompt)
         return type("Result", (), {"output": text})()
 
@@ -206,6 +207,106 @@ async def test_intake_attachments_and_agent_grillme(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_intake_passes_selection_mode_and_retains_assignment_provenance(tmp_path: Path) -> None:
+    seen_options: dict[str, Any] = {}
+
+    async def executor(prompt: str, **options: Any):
+        seen_options.update(options)
+        options["execution_metadata"].update(
+            {
+                "decision_id": "decision-1",
+                "actual_provider": "codex",
+                "actual_model": "gpt-5",
+            }
+        )
+        return json.dumps({"reply": "What should happen when the list is empty?"}), "codex", "gpt-5"
+
+    result = await IntakeAgent(executor, tmp_path).respond(
+        [IntakeMessage(thread_id="thread-1", role="user", content="Build inventory")],
+        selection_mode="PROVIDER_PREFERENCE",
+        provider_id="codex",
+        allow_fallback=True,
+    )
+    assert seen_options["selection_mode"] == "PROVIDER_PREFERENCE"
+    assert seen_options["allow_fallback"] is True
+    assert result.assignment_provenance["decision_id"] == "decision-1"
+    assert result.provider_id == "codex"
+
+
+def test_grillme_uses_dynamic_assignment_and_persists_provenance(
+    tmp_path: Path, login_as_test_owner
+) -> None:
+    selected_requests: list[Any] = []
+
+    async def runner(container: AgentContainer, prompt: str) -> str:
+        return json.dumps({"reply": "What should happen when inventory is empty?"})
+
+    app = create_app(
+        tmp_path / "intake-dynamic.sqlite",
+        container_dir=tmp_path / "containers",
+        project=tmp_path,
+    )
+    with TestClient(app, headers={"X-Dagger-Token": app.state.api_auth_token}) as client:
+        login_as_test_owner(client, app)
+        app.state.orchestrator = FakeOrchestrator(runner)
+        client.portal.call(
+            app.state.db.upsert_container,
+            AgentContainer(
+                container_id="intake-codex",
+                name="Codex",
+                role="planner",
+                provider="codex",
+                model="gpt-5",
+                active=True,
+            ),
+        )
+
+        class _DynamicControlPlane:
+            class governance:
+                @staticmethod
+                async def is_provider_authorized(project_id, provider_id, cost_tier):
+                    return True, "authorized"
+
+            @staticmethod
+            async def assign_role(request):
+                selected_requests.append(request)
+                return SimpleNamespace(
+                    decision_id="decision-intake-1",
+                    role=request.role,
+                    responsibility=request.responsibility,
+                    selection_mode=request.selection_mode,
+                    requested_provider=request.preferred_provider,
+                    requested_model=request.requested_model,
+                    selected_provider="codex",
+                    selected_model="gpt-5",
+                    model_developer="OpenAI",
+                    model_version="unknown",
+                    execution_config="subscription_cli",
+                    resource_pool_id="pool:codex",
+                    assignment_rationale="Selected the eligible Codex subscription model.",
+                    fallback_candidates=[],
+                )
+
+        app.state.dynamic_control_plane = _DynamicControlPlane()
+        thread = client.post(
+            "/api/intake/threads",
+            json={"title": "Dynamic discovery", "selection_mode": "AUTOMATIC"},
+        ).json()
+        response = client.post(
+            f"/api/intake/threads/{thread['thread_id']}/messages",
+            json={"content": "Track household equipment", "selection_mode": "AUTOMATIC"},
+        )
+        assert response.status_code == 200, response.text
+        assert selected_requests[0].role == "intake"
+        assert selected_requests[0].selection_mode == "AUTOMATIC"
+        assistant = response.json()["assistant_message"]
+        assert assistant["provider_id"] == "codex"
+        assert assistant["model"] == "gpt-5"
+        assert assistant["assignment_provenance"]["decision_id"] == "decision-intake-1"
+        assert assistant["assignment_provenance"]["model_developer"] == "OpenAI"
+
+
+@pytest.mark.asyncio
 async def test_project_manager_decompose_includes_backlog_review() -> None:
     captured: list[str] = []
 
@@ -259,7 +360,9 @@ async def test_project_manager_decompose_includes_backlog_review() -> None:
     assert "Refined spec" in captured[0]
 
 
-def test_server_intake_backlog_and_planning_trigger(tmp_path: Path) -> None:
+def test_server_intake_backlog_and_planning_trigger(
+    tmp_path: Path, login_as_test_owner
+) -> None:
     async def runner(container: AgentContainer, prompt: str) -> str:
         assert container.allowed_tools == ["read", "search"]
         if "Conversational Intake Agent" in prompt:
@@ -299,7 +402,8 @@ def test_server_intake_backlog_and_planning_trigger(tmp_path: Path) -> None:
         project=tmp_path,
     )
 
-    with TestClient(app) as client:
+    with TestClient(app, headers={"X-Dagger-Token": app.state.api_auth_token}) as client:
+        login_as_test_owner(client, app)
         app.state.orchestrator = orch
         # Seed a healthy LLM container
         client.portal.call(
@@ -341,7 +445,8 @@ def test_server_intake_backlog_and_planning_trigger(tmp_path: Path) -> None:
         assert t_patch.status_code == 200
         assert t_patch.json()["title"] == "Sprint 2B"
 
-        # Cross-provider routing parity
+        # Cross-provider routing parity (authorize metered_api for 'api' provider test)
+        client.put("/api/dynamic/policies/project/default", json={"paid_consumption_authorized": True})
         for pid in ("agy", "claude", "codex", "gemini", "copilot", "groq", "api", "local"):
             r = client.post(
                 f"/api/intake/threads/{thread_id}/messages",
@@ -609,7 +714,7 @@ def test_server_question_answers_routing_and_backlog_clarification_header(tmp_pa
         project=tmp_path,
     )
 
-    with TestClient(app) as client:
+    with TestClient(app, headers={"X-Dagger-Token": app.state.api_auth_token}) as client:
         app.state.orchestrator = orch
         client.portal.call(
             app.state.db.upsert_container,
@@ -772,7 +877,7 @@ def test_task_clarify_structured_question_answers_and_regroom_persistence(tmp_pa
         project=tmp_path,
     )
 
-    with TestClient(app) as client:
+    with TestClient(app, headers={"X-Dagger-Token": app.state.api_auth_token}) as client:
         app.state.orchestrator = orch
         client.portal.call(
             app.state.db.upsert_container,
@@ -784,6 +889,10 @@ def test_task_clarify_structured_question_answers_and_regroom_persistence(tmp_pa
                 model="claude-sonnet",
                 active=True,
             ),
+        )
+        client.portal.call(
+            app.state.db.upsert_capability,
+            EndpointCapability(provider="claude", model_name="claude-sonnet", healthy=True, is_llm=True),
         )
         create_resp = client.post(
             "/api/tasks",
@@ -880,7 +989,7 @@ def test_patch_task_title_description_vs_auto_promote(tmp_path: Path) -> None:
         project=tmp_path,
     )
 
-    with TestClient(app) as client:
+    with TestClient(app, headers={"X-Dagger-Token": app.state.api_auth_token}) as client:
         app.state.orchestrator = orch
         client.portal.call(
             app.state.db.upsert_container,
@@ -892,6 +1001,10 @@ def test_patch_task_title_description_vs_auto_promote(tmp_path: Path) -> None:
                 model="claude-sonnet",
                 active=True,
             ),
+        )
+        client.portal.call(
+            app.state.db.upsert_capability,
+            EndpointCapability(provider="claude", model_name="claude-sonnet", healthy=True, is_llm=True),
         )
         create_resp = client.post(
             "/api/tasks",
@@ -948,7 +1061,7 @@ def test_backlog_review_backward_compatibility_and_clarify_upsert_and_status_gua
         container_dir=tmp_path / "containers",
         project=tmp_path,
     )
-    with TestClient(app) as client:
+    with TestClient(app, headers={"X-Dagger-Token": app.state.api_auth_token}) as client:
         # 404 on missing task
         assert client.post("/api/tasks/missing-id/clarify", json={"answer": "hi"}).status_code == 404
 

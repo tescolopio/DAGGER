@@ -9,7 +9,7 @@ import {
   Terminal,
   X,
 } from 'lucide-react';
-import type { BacklogReadiness, QuestionAnswer, Task, TaskStatus } from '../types';
+import type { AssignmentDecision, BacklogReadiness, FailoverEvent, QuestionAnswer, Task, TaskStatus } from '../types';
 
 const STATUS_OPTIONS: TaskStatus[] = [
   'Backlog',
@@ -119,6 +119,10 @@ export default function TaskDetailModal({
   onClarify,
   onApprove,
   onOpenActivity,
+  assignment,
+  failovers = [],
+  fallbackAlerts = [],
+  onReassign,
 }: {
   task: Task | null;
   onClose: () => void;
@@ -134,6 +138,17 @@ export default function TaskDetailModal({
   ) => Promise<void>;
   onApprove: (id: string) => Promise<void> | void;
   onOpenActivity: (task: Task) => void;
+  assignment?: AssignmentDecision | null;
+  failovers?: FailoverEvent[];
+  fallbackAlerts?: import('../types').FallbackAlert[];
+  onReassign?: (payload: {
+    task_id: string;
+    run_id: string;
+    role: string;
+    responsibility?: string;
+    target_provider_id?: string;
+    target_model_id?: string;
+  }) => Promise<void>;
 }) {
   const [titleDraft, setTitleDraft] = useState('');
   const [descriptionDraft, setDescriptionDraft] = useState('');
@@ -141,6 +156,8 @@ export default function TaskDetailModal({
   const [note, setNote] = useState('');
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [localError, setLocalError] = useState('');
+  const [reassignProvider, setReassignProvider] = useState('');
+  const [reassignModel, setReassignModel] = useState('');
 
   const prevTaskIdRef = useRef<string | null>(null);
   const prevTitleRef = useRef<string>('');
@@ -375,6 +392,30 @@ export default function TaskDetailModal({
         </div>
 
         <div className="task-detail-body">
+          {task && fallbackAlerts.filter(a => (a.task_id && a.task_id === task.task_id) || (a.run_id && task.run_id && a.run_id === task.run_id)).length > 0 && (
+            <div
+              className="fallback-alert-callout"
+              style={{
+                background: 'rgba(245, 158, 11, 0.12)',
+                border: '1px solid rgba(245, 158, 11, 0.4)',
+                borderRadius: 8,
+                padding: '10px 12px',
+                marginBottom: 12,
+                color: '#fcd34d',
+                fontSize: '0.85rem',
+              }}
+            >
+              <strong>Fallback / Degraded Mode Active</strong>
+              {fallbackAlerts
+                .filter(a => (a.task_id && a.task_id === task.task_id) || (a.run_id && task.run_id && a.run_id === task.run_id))
+                .map((a, idx) => (
+                  <div key={`${a.timestamp}-${idx}`} style={{ marginTop: 4 }}>
+                    <code>{a.fallback_mode}</code>
+                    {a.previous_provider || a.provider ? ` (${a.previous_provider || 'unknown'} → ${a.provider || 'fallback'})` : ''}: {a.reason}
+                  </div>
+                ))}
+            </div>
+          )}
           {localError && (
             <div className="error-banner" role="alert">
               {localError}
@@ -382,6 +423,46 @@ export default function TaskDetailModal({
                 <X size={15} />
               </button>
             </div>
+          )}
+          {(task.ref_code ||
+            task.work_item_type ||
+            task.epic_ref ||
+            task.parent_id ||
+            task.sprint_name ||
+            (task.requirement_refs?.length ?? 0) > 0 ||
+            (task.dependency_refs?.length ?? 0) > 0 ||
+            task.blocking_reason ||
+            (task.pending_decision_count ?? 0) > 0 ||
+            task.development_authorized !== undefined) && (
+            <section className="task-detail-section">
+              <div className="task-detail-section-header">
+                <h3>Project Lifecycle Metadata</h3>
+                {task.development_authorized !== undefined && (
+                  <span className="pill" style={{ fontSize: 11, color: task.development_authorized ? '#6ee7b7' : '#fcd34d' }}>
+                    {task.development_authorized ? 'Development Authorized' : 'Awaiting Authorization'}
+                  </span>
+                )}
+              </div>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, fontSize: 12, color: '#b8bac4' }}>
+                {task.ref_code && <span className="pill">Ref: {task.ref_code}</span>}
+                {task.work_item_type && <span className="pill">Type: {task.work_item_type}</span>}
+                {task.epic_ref && <span className="pill">Epic: {task.epic_ref}</span>}
+                {task.parent_id && <span className="pill">Parent: {task.parent_id}</span>}
+                {task.sprint_name && <span className="pill">Sprint: {task.sprint_name}</span>}
+                {(task.pending_decision_count ?? 0) > 0 && (
+                  <span className="pill" style={{ color: '#fcd34d' }}>Pending Decisions: {task.pending_decision_count}</span>
+                )}
+                {task.blocking_reason && (
+                  <span className="pill" style={{ color: '#fda4af' }}>Blocked: {task.blocking_reason}</span>
+                )}
+                {(task.requirement_refs?.length ?? 0) > 0 && (
+                  <span className="pill">Reqs: {task.requirement_refs!.join(', ')}</span>
+                )}
+                {(task.dependency_refs?.length ?? 0) > 0 && (
+                  <span className="pill">Deps: {task.dependency_refs!.join(', ')}</span>
+                )}
+              </div>
+            </section>
           )}
           {hasQuestionsSection && (
             <section className="task-detail-section task-detail-questions-section">
@@ -571,6 +652,125 @@ export default function TaskDetailModal({
                       <li key={i}>{item}</li>
                     ))}
                   </ul>
+                </div>
+              )}
+            </section>
+          )}
+
+          {(assignment || failovers.length > 0 || (onReassign && task.run_id)) && (
+            <section className="mt-4 rounded-lg border border-zinc-800 bg-zinc-900/60 p-3 text-xs text-zinc-200">
+              <h4 className="mb-2 text-sm font-semibold text-zinc-100">Dynamic Orchestration</h4>
+              {assignment ? (
+                <div className="mb-3 flex flex-col gap-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded bg-zinc-950/70 px-2.5 py-1.5">
+                    <span>
+                      Assigned: <strong className="font-mono text-indigo-300">{assignment.selected_provider}/{assignment.selected_model}</strong>
+                      <span className="ml-2 text-zinc-400">({assignment.role})</span>
+                    </span>
+                    <span className="font-mono text-emerald-300">Score: {assignment.total_score.toFixed(2)}</span>
+                  </div>
+                  <div className="grid gap-x-4 gap-y-1 text-[11px] text-zinc-400 sm:grid-cols-2">
+                    <span>Responsibility: {assignment.responsibility}</span>
+                    <span>
+                      Model developer: {assignment.model_developer}
+                      {' '}({assignment.model_developer_confidence}; {assignment.model_developer_source})
+                    </span>
+                    <span>
+                      Model version: {assignment.model_version_confidence === 'unknown' ? 'Not reported' : assignment.model_version}
+                      {' '}({assignment.model_version_confidence})
+                    </span>
+                    <span>
+                      Execution config: {assignment.execution_config_confidence === 'unknown' ? 'Not reported' : assignment.execution_config}
+                      {' '}({assignment.execution_config_confidence})
+                    </span>
+                    <span>
+                      Resource pool: {assignment.resource_pool_id} ({assignment.resource_pool_confidence})
+                    </span>
+                  </div>
+                  {assignment.factor_scores.length > 0 && (
+                    <div className="flex flex-col gap-1">
+                      <div className="text-[11px] font-medium text-zinc-400">Assignment Decision Rationale</div>
+                      {assignment.factor_scores.map(f => (
+                        <div key={f.factor} className="grid grid-cols-12 items-center gap-2 text-[11px]">
+                          <span className="col-span-4 truncate text-zinc-300">{f.factor}</span>
+                          <div className="col-span-4 h-1.5 rounded-full bg-zinc-800 overflow-hidden">
+                            <div
+                              className="h-full bg-indigo-500"
+                              style={{ width: `${Math.min(100, Math.max(0, Math.round(f.raw_score * 100)))}%` }}
+                            />
+                          </div>
+                          <span className="col-span-4 truncate text-zinc-400" title={f.reason}>
+                            {f.weighted_score.toFixed(2)} · {f.reason}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <p className="mb-2 text-zinc-400">No dynamic assignment decision recorded for this task yet.</p>
+              )}
+
+              {failovers.length > 0 && (
+                <div className="mb-3 flex flex-col gap-1.5">
+                  <div className="text-[11px] font-medium text-amber-300">Failover History ({failovers.length})</div>
+                  {failovers.map(ev => (
+                    <div key={ev.event_id} className="rounded border border-zinc-800 bg-zinc-950/70 px-2.5 py-1.5 text-[11px]">
+                      <div className="flex items-center justify-between">
+                        <span className="font-medium text-amber-300">{ev.reason}</span>
+                        <span className="text-zinc-500">{new Date(ev.occurred_at).toLocaleString()}</span>
+                      </div>
+                      <div className="font-mono text-zinc-300">
+                        {ev.from_provider}/{ev.from_model} → {ev.to_provider ? `${ev.to_provider}/${ev.to_model}` : 'Unassigned'}
+                      </div>
+                      {ev.error_detail && <div className="text-zinc-400">{ev.error_detail}</div>}
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {onReassign && task.run_id && (
+                <div className="flex flex-wrap items-center gap-2 border-t border-zinc-800 pt-2.5">
+                  <input
+                    type="text"
+                    placeholder="Target provider (optional)"
+                    value={reassignProvider}
+                    onChange={e => setReassignProvider(e.target.value)}
+                    className="rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-[11px] text-zinc-100"
+                  />
+                  <input
+                    type="text"
+                    placeholder="Target model (optional)"
+                    value={reassignModel}
+                    onChange={e => setReassignModel(e.target.value)}
+                    className="rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-[11px] text-zinc-100"
+                  />
+                  <button
+                    type="button"
+                    disabled={busyAction === 'reassign'}
+                    onClick={async () => {
+                      if (!task.run_id) return;
+                      setBusyAction('reassign');
+                      setLocalError('');
+                      try {
+                        await onReassign({
+                          task_id: task.task_id,
+                          run_id: task.run_id,
+                          role: assignment?.role ?? 'developer',
+                          responsibility: `${task.title}: ${task.description ?? ''}`.trim(),
+                          target_provider_id: reassignProvider.trim() || undefined,
+                          target_model_id: reassignModel.trim() || undefined,
+                        });
+                      } catch (err) {
+                        setLocalError(err instanceof Error ? err.message : 'Reassignment failed.');
+                      } finally {
+                        setBusyAction(null);
+                      }
+                    }}
+                    className="rounded bg-indigo-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
+                  >
+                    {busyAction === 'reassign' ? 'Reassigning...' : 'Manual Reassign'}
+                  </button>
                 </div>
               )}
             </section>

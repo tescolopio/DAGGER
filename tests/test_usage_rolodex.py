@@ -78,6 +78,7 @@ async def test_usage_events_logging_and_rolling_summary(tmp_path: Path):
 
 
 def test_vault_0o600_isolation_and_cli_env_stripping(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr("dagger.providers.cli_runners.resolve_cli_executable", lambda provider: provider)
     vault_file = tmp_path / "creds" / "credentials.env"
     monkeypatch.setenv("DAGGER_CREDENTIALS_FILE", str(vault_file))
 
@@ -151,6 +152,11 @@ async def test_generator_discovers_vault_containers_and_rolodex_and_downshift(
     db = DatabaseManager(tmp_path / "dagger.sqlite3")
     await db.initialize()
     try:
+        from dagger.dynamic.models import ProjectProviderPolicy
+
+        await db.upsert_project_provider_policy(
+            ProjectProviderPolicy(project_id="default", paid_consumption_authorized=True)
+        )
         gen = AgentGenerator(
             db,
             export_dir=tmp_path / "containers",
@@ -259,11 +265,23 @@ async def test_pm_decompose_goal_injects_rolodex_text(tmp_path: Path):
     assert "groq_fast_router" in captured_prompts[0]
 
 
-def test_server_provider_status_login_rolodex_downshift_and_usage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+def test_server_provider_status_login_rolodex_downshift_and_usage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, login_as_test_owner
+):
     vault_file = tmp_path / "credentials.env"
     monkeypatch.setenv("DAGGER_CREDENTIALS_FILE", str(vault_file))
+    # Provide a real choice for downshift even on hosts without subscription CLIs.
+    monkeypatch.setattr("shutil.which", lambda cmd: "/bin/codex" if cmd == "codex" else None)
+
+    async def probe(*args, timeout):
+        if args[1:] == ("debug", "models"):
+            return True, 0, '{"models":[{"slug":"gpt-6.3-astra"},{"slug":"gpt-4.1-mini"}]}', ""
+        return True, 0, "ok", ""
+
+    monkeypatch.setattr("dagger.providers.discovery._run_cli_probe", probe)
     app = create_app(db_path=tmp_path / "dagger.sqlite3", container_dir=tmp_path / "containers")
-    with TestClient(app) as client:
+    with TestClient(app, headers={"X-Dagger-Token": app.state.api_auth_token}) as client:
+        login_as_test_owner(client, app)
         status_resp = client.get("/api/providers/status")
         assert status_resp.status_code == 200
         providers = status_resp.json()["providers"]
@@ -290,7 +308,8 @@ def test_server_provider_status_login_rolodex_downshift_and_usage(tmp_path: Path
         assert usage_resp.status_code == 200
         assert "subscriptions" in usage_resp.json()
 
-        target_entry = data["entries"][0]
+        target_entry = next(entry for entry in data["entries"] if entry["provider"] == "codex")
+        assert target_entry["model"] == "gpt-6.3-astra"
         target_id = target_entry["container_id"]
         ds_resp = client.post(f"/api/containers/{target_id}/downshift", json={})
         assert ds_resp.status_code == 200
@@ -304,6 +323,12 @@ def test_server_provider_status_login_rolodex_downshift_and_usage(tmp_path: Path
             )
             assert bad_ds.status_code in (400, 404)
 
+        from dagger.providers.discovery import DiscoveryResult
+
+        monkeypatch.setattr(
+            "dagger.providers.discovery._discover_groq",
+            AsyncMock(return_value=DiscoveryResult(provider_id="groq", status="configured")),
+        )
         cred_resp = client.post(
             "/api/providers/credentials",
             json={"provider": "groq", "api_key": "gsk_server_saved_123"},
@@ -334,7 +359,9 @@ def test_server_provider_status_login_rolodex_downshift_and_usage(tmp_path: Path
             assert "DAGGER_API_KEY" not in captured_login_envs[0]
 
 
-def test_server_interactive_oauth_login_and_complete(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+def test_server_interactive_oauth_login_and_complete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, login_as_test_owner
+):
     import asyncio
 
     vault_file = tmp_path / "credentials.env"
@@ -380,10 +407,11 @@ def test_server_interactive_oauth_login_and_complete(tmp_path: Path, monkeypatch
         def kill(self) -> None:
             self.returncode = -9
 
-    with TestClient(app) as client:
+    with TestClient(app, headers={"X-Dagger-Token": app.state.api_auth_token}) as client:
+        login_as_test_owner(client, app)
         captured_envs: list[dict[str, str]] = []
         proc_callback = _FakeInteractiveProc(
-            [b"Open https://auth.example.test/oauth?client=123 and enter code ABCD-1234.\n"]
+            [b"Open https://auth.example.test/oauth?client=123&redirect_uri=http%3A%2F%2Flocalhost%3A54321%2Fcallback and enter code ABCD-1234.\n"]
         )
 
         async def fake_exec_callback(*args, **kwargs):
@@ -396,8 +424,8 @@ def test_server_interactive_oauth_login_and_complete(tmp_path: Path, monkeypatch
             assert resp.status_code == 200
             body = resp.json()
             assert body["status"] == "awaiting_callback"
-            assert body["auth_url"] == "https://auth.example.test/oauth?client=123"
-            assert body["device_url"] == "https://auth.example.test/oauth?client=123"
+            assert body["auth_url"] == "https://auth.example.test/oauth?client=123&redirect_uri=http%3A%2F%2Flocalhost%3A54321%2Fcallback"
+            assert body["device_url"] == "https://auth.example.test/oauth?client=123&redirect_uri=http%3A%2F%2Flocalhost%3A54321%2Fcallback"
             assert body["device_code"] == "ABCD-1234"
             assert captured_envs[0].get("BROWSER") == "echo"
 
@@ -688,6 +716,7 @@ async def test_copilot_gh_auth_fallback_and_gemini_probe(tmp_path: Path, monkeyp
             return False, "auth status unsupported"
 
         monkeypatch.setattr("shutil.which", lambda name: f"/usr/bin/{name}" if name == "gemini" else None)
+        monkeypatch.setattr("dagger.agents.generator.resolve_cli_executable", lambda provider: "/usr/bin/gemini")
         monkeypatch.setattr(gen, "_command", fake_cmd_gemini)
         cap_gemini = await gen._probe_cli(gemini_c)
         assert cap_gemini.healthy is True
@@ -1001,7 +1030,7 @@ def test_agy_cli_runner_model_and_effort_normalization():
         assert expected_model in AgyCliRunner.SUPPORTED_MODELS
         assert runner.normalize_model_and_effort(raw_model) == (expected_model, None)
         container = AgentContainer(
-            name="agy_test", role="fast_auditor", provider="agy", model=raw_model
+            name="agy_test", role="fast_auditor", provider="agy", model=raw_model, allowed_tools=["read", "write"]
         )
         args = runner.arguments(container, "check", None)
         assert "--effort" not in args
@@ -1021,11 +1050,10 @@ def test_agy_cli_runner_model_and_effort_normalization():
     )
     ro_args = runner.arguments(ro_container, "audit", None)
     assert ro_args[0:2] == ["agy", "-p"]
-    assert ro_args[2].startswith("audit") and "[HEADLESS DIRECTIVE]" in ro_args[2]
+    assert "audit" in ro_args[2] and "[HEADLESS DIRECTIVE]" in ro_args[2]
     assert ro_args[3:] == [
-        "--model", "gemini-4-neon-high", "--disable-slash-commands"
+        "--model", "gemini-4-neon-high", "--disable-slash-commands", "--mode", "plan"
     ]
-    assert "--mode" not in ro_args
     assert "--dangerously-skip-permissions" not in ro_args
 
     # Swarm container also runs headless single-agent with slash commands disabled and omits --effort.
@@ -1228,7 +1256,8 @@ def test_cli_runners_write_vs_read_only_permission_flags(tmp_path):
     assert "--mode" not in agy_write_args
 
     agy_ro_args = agy.arguments(ro_container, "audit", out)
-    assert "--mode" not in agy_ro_args
+    assert "--mode" in agy_ro_args
+    assert "plan" in agy_ro_args
     assert "--dangerously-skip-permissions" not in agy_ro_args
 
     codex = CodexCliRunner()
@@ -1566,9 +1595,14 @@ async def test_orchestrator_routes_artifact_milestone_to_write_capable_container
         )
         assert (await orch.select(m_write_path)).container_id == "z_agy_swarm_squad"
 
-        # 3. Graceful fallback when no write-capable container is active
+        pinned = m_art.model_copy(update={"assigned_container_id": ro_auditor.container_id})
+        with pytest.raises(RuntimeError, match="write-capable"):
+            await orch.select(pinned)
+
+        # A missing writer must fail closed, even with a matching auditor.
         await db.upsert_container(writer.model_copy(update={"active": False}))
-        assert (await orch.select(m_art)).container_id == "a_repo_auditor_agy"
+        with pytest.raises(RuntimeError, match="write-capable"):
+            await orch.select(m_art)
 
 
 @pytest.mark.asyncio

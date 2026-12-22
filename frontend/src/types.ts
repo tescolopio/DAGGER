@@ -1,3 +1,5 @@
+export * from './types/project';
+
 export type TaskStatus = 'Backlog' | 'Planning' | 'Running' | 'DoD Audit' | 'Review' | 'Done' | 'Failed';
 export type BacklogReadiness = 'unreviewed' | 'reviewing' | 'ready' | 'needs_clarification' | 'error';
 
@@ -28,6 +30,20 @@ export interface Task {
   backlog_review?: BacklogReview | null;
   auto_promote?: boolean;
   intake_thread_id?: string | null;
+  project_id?: string | null;
+  work_item_id?: string | null;
+  work_item_type?: string;
+  ref_code?: string | null;
+  parent_id?: string | null;
+  epic_ref?: string | null;
+  sprint_id?: string | null;
+  sprint_name?: string | null;
+  requirement_refs?: string[];
+  dependency_refs?: string[];
+  blocking_reason?: string | null;
+  pending_decision_count?: number;
+  lifecycle_column?: string | null;
+  development_authorized?: boolean;
 }
 
 export interface Agent {
@@ -77,6 +93,13 @@ export interface AvailableModel {
   provider_id: string;
   model_id: string;
   display_name?: string | null;
+  model_developer?: string | null;
+  model_developer_confidence?: DataConfidence;
+  model_developer_source?: string | null;
+  model_version?: string | null;
+  model_version_confidence?: DataConfidence;
+  execution_config?: string | null;
+  execution_config_confidence?: DataConfidence;
   available: boolean;
   is_llm: boolean;
   context_window?: number;
@@ -140,6 +163,8 @@ export interface ProviderStatus {
   kind: ProviderStatusKind | string;
   status: ProviderAuthStatus | string;
   detail: string;
+  executable_path?: string | null;
+  cli_version?: string | null;
   supports_login: boolean;
   supports_api_key: boolean;
   supports_base_url?: boolean;
@@ -325,6 +350,9 @@ export interface IntakeMessage {
   content: string;
   provider_id?: string | null;
   model?: string | null;
+  selection_mode?: 'AUTOMATIC' | 'PROVIDER_PREFERENCE' | 'MANUAL' | null;
+  allow_fallback?: boolean;
+  assignment_provenance?: Record<string, unknown>;
   attachments: IntakeAttachment[];
   proposed_tasks: ProposedTask[];
   open_questions?: string[];
@@ -339,6 +367,8 @@ export interface IntakeThread {
   title: string;
   provider_id?: string | null;
   model?: string | null;
+  selection_mode?: 'AUTOMATIC' | 'PROVIDER_PREFERENCE' | 'MANUAL' | null;
+  allow_fallback: boolean;
   grill_mode: boolean;
   created_at: string;
   updated_at: string;
@@ -386,4 +416,285 @@ export interface IntakeSendMessageResponse {
 export interface IntakeCommitTasksResponse {
   tasks: Task[];
   message: IntakeMessage;
+}
+
+// --- Phase 9: Dynamic Orchestration & Resource Management ---
+
+export type DataConfidence = 'verified' | 'estimated' | 'unknown';
+export type DynamicProviderCategory = 'subscription_cli' | 'local_inference' | 'metered_api' | 'aggregator' | 'custom';
+export type DynamicAuthStatus = 'authenticated' | 'unauthenticated' | 'expired' | 'unknown' | 'not_required';
+export type SchedulingStrategy =
+  | 'subscription_first'
+  | 'local_first'
+  | 'quality_first'
+  | 'balanced'
+  | 'cost_minimization'
+  | 'latency_first';
+
+export type FailoverReason =
+  | 'usage_exhaustion'
+  | 'provider_outage'
+  | 'auth_expiration'
+  | 'model_unavailable'
+  | 'excessive_latency'
+  | 'repeated_failure'
+  | 'context_limit'
+  | 'resource_constraint'
+  | 'manual_override';
+
+export interface DynamicDiscoveredModel {
+  provider_id: string;
+  model_id: string;
+  display_name?: string | null;
+  model_version: string;
+  model_version_confidence: DataConfidence;
+  execution_config: string;
+  execution_config_confidence: DataConfidence;
+  model_developer: string;
+  model_developer_confidence: DataConfidence;
+  model_developer_source: string;
+  available: boolean;
+  is_llm: boolean;
+  context_window: number;
+  supports_tools: boolean;
+  supports_vision: boolean;
+  cost_tier: string;
+  estimated_cost_per_1k_tokens: number;
+  discovery_source: string;
+  last_checked: string;
+}
+
+export interface DynamicProviderDescriptor {
+  provider_id: string;
+  display_name: string;
+  category: DynamicProviderCategory;
+  cost_tier: string;
+  auth_status: DynamicAuthStatus;
+  enabled: boolean;
+  healthy: boolean;
+  base_url?: string | null;
+  binary_path?: string | null;
+  api_key_env?: string | null;
+  models: DynamicDiscoveredModel[];
+  metadata: Record<string, unknown>;
+  updated_at: string;
+}
+
+export interface ModelCapabilityProfile {
+  profile_key: string;
+  provider_id: string;
+  model_id: string;
+  model_version: string;
+  model_version_confidence: DataConfidence;
+  execution_config: string;
+  execution_config_confidence: DataConfidence;
+  model_developer: string;
+  model_developer_confidence: DataConfidence;
+  model_developer_source: string;
+  capabilities: Record<string, number>;
+  source: string;
+  confidence: DataConfidence;
+  sample_count: number;
+  context_window: number;
+  supports_tools: boolean;
+  supports_vision: boolean;
+  cost_tier: string;
+  estimated_cost_per_1k_tokens: number;
+  updated_at: string;
+}
+
+export interface AllowancePool {
+  pool_id: string;
+  provider_id: string;
+  account_id: string;
+  window_type: 'rolling_5h' | 'daily' | 'monthly' | 'unlimited' | 'custom';
+  total_units: number;
+  used_units: number;
+  reserved_units: number;
+  unit_name: string;
+  confidence: DataConfidence;
+  reset_at?: string | null;
+  updated_at: string;
+}
+
+export interface SpendingLimitConfig {
+  config_id: string;
+  scope_type: 'global' | 'project' | 'provider' | 'run';
+  scope_id: string;
+  max_usd_daily: number;
+  max_usd_monthly: number;
+  spent_usd_daily: number;
+  spent_usd_monthly: number;
+  hard_stop: boolean;
+  updated_at: string;
+}
+
+export interface ProviderHealthSnapshot {
+  provider_id: string;
+  healthy: boolean;
+  auth_status: DynamicAuthStatus;
+  latency_ms: number;
+  error_rate: number;
+  consecutive_failures: number;
+  last_error?: string | null;
+  checked_at: string;
+}
+
+export interface ConsumptionForecast {
+  pool_id: string;
+  provider_id: string;
+  burn_rate_per_hour: number;
+  estimated_hours_remaining?: number | null;
+  confidence: DataConfidence;
+  generated_at: string;
+}
+
+export interface ResourceExhaustionWarning {
+  warning_id: string;
+  pool_id: string;
+  provider_id: string;
+  severity: 'info' | 'warning' | 'critical';
+  message: string;
+  remaining_ratio: number;
+  created_at: string;
+}
+
+export interface ResourceOverview {
+  pools: AllowancePool[];
+  health_snapshots: ProviderHealthSnapshot[];
+  warnings: ResourceExhaustionWarning[];
+  forecasts: ConsumptionForecast[];
+  generated_at: string;
+}
+
+export interface RolePolicy {
+  role: string;
+  required_capabilities: Record<string, number>;
+  preferred_capabilities: Record<string, number>;
+  preferred_providers: string[];
+  preferred_models: string[];
+  preferred_model_developers: string[];
+  min_context_window: number;
+  requires_tools: boolean;
+  requires_vision: boolean;
+  allowed_cost_tiers: string[];
+  scheduling_strategy: SchedulingStrategy;
+  max_concurrency: number;
+  updated_at: string;
+}
+
+export interface FactorScore {
+  factor: string;
+  weight: number;
+  raw_score: number;
+  weighted_score: number;
+  reason: string;
+}
+
+export interface AssignmentDecision {
+  decision_id: string;
+  request_id: string;
+  run_id: string;
+  task_id: string;
+  role: string;
+  responsibility: string;
+  selection_mode: 'AUTOMATIC' | 'PROVIDER_PREFERENCE' | 'MANUAL';
+  requested_provider?: string | null;
+  requested_model?: string | null;
+  allow_fallback: boolean;
+  assignment_rationale: string;
+  selected_provider: string;
+  selected_model: string;
+  model_developer: string;
+  model_developer_confidence: DataConfidence;
+  model_developer_source: string;
+  model_version: string;
+  model_version_confidence: DataConfidence;
+  execution_config: string;
+  execution_config_confidence: DataConfidence;
+  resource_pool_id: string;
+  resource_pool_confidence: DataConfidence;
+  profile_key: string;
+  cost_tier: string;
+  total_score: number;
+  factor_scores: FactorScore[];
+  fallback_candidates: string[];
+  decided_at: string;
+}
+
+export interface AuthoritativeLease {
+  lease_key: string;
+  owner_id: string;
+  fence_token: number;
+  acquired_at: string;
+  expires_at: string;
+  metadata: Record<string, unknown>;
+}
+
+export interface FailoverEvent {
+  event_id: string;
+  run_id: string;
+  task_id: string;
+  from_provider: string;
+  from_model: string;
+  to_provider?: string | null;
+  to_model?: string | null;
+  reason: FailoverReason;
+  error_detail: string;
+  occurred_at: string;
+}
+
+export interface PerformanceSummary {
+  profile_key: string;
+  role: string;
+  total_runs: number;
+  success_count: number;
+  success_rate: number;
+  avg_latency_ms: number;
+  avg_quality_score?: number | null;
+  total_cost_usd: number;
+}
+
+export interface ProjectProviderPolicy {
+  project_id: string;
+  allowed_providers: string[];
+  selection_mode: 'AUTOMATIC' | 'PROVIDER_PREFERENCE' | 'MANUAL';
+  preferred_provider?: string | null;
+  preferred_model?: string | null;
+  allow_fallback: boolean;
+  execution_trust_confirmed: boolean;
+  blocked_providers: string[];
+  allowed_cost_tiers: string[];
+  paid_consumption_authorized: boolean;
+  paid_authorized_by?: string | null;
+  paid_max_usd: number;
+  paid_reason?: string | null;
+  data_classification_max: string;
+  updated_at: string;
+}
+
+export interface GovernanceAuditEvent {
+  event_id: string;
+  project_id: string;
+  actor: string;
+  action: string;
+  provider_id?: string | null;
+  allowed: boolean;
+  reason: string;
+  details: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface FallbackAlert {
+  id: string;
+  run_id?: string;
+  task_id?: string;
+  milestone_id?: string;
+  fallback_mode: 'dynamic_to_legacy' | 'provider_failover' | string;
+  reason: string;
+  previous_provider?: string;
+  previous_model?: string;
+  provider?: string;
+  model?: string;
+  timestamp: string;
 }
