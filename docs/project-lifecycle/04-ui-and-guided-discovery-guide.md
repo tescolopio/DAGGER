@@ -64,5 +64,12 @@ available.
 - **Dispositions**: Every question supports direct answering or quick dispositions: *Use recommendation*, *Decide from my infrastructure*, *Defer to later release*, *I don't know* (recorded as `working_assumption`, never promoted to `user_explicit`), *Explain options*, and *Edit answer*.
 - **Edit Invalidation**: Editing a previously answered question surfaces `DiscoveryInvalidation` alerts for any affected knowledge items, plans, or work items.
 - **Readiness Transparency**: `ReadinessAssessment` displays the numeric score, `score_formula_explanation`, counts (`blocking`, `important`, `optional`, `deferred`), unresolved blockers, and an **Approve Documented Assumptions** action.
+- **Unresolved answers and findings**: A saved answer marked `unknown`,
+  `delegated`, `deferred`, or `revisited` is not a resolved blocking answer.
+  The discovery view identifies blocking questions; edit their answers to
+  resolve them. In **Requirements**, inspect the referenced contradiction
+  findings. If a finding is invalid, dismiss it with a reason; this retains
+  the finding and its reason, removes its blockers, and allows it to be
+  restored. Do not dismiss a genuine conflict without resolving it.
 
 *API & Types*: `frontend/src/api/project.ts`, `frontend/src/types/project.ts`.

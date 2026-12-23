@@ -56,6 +56,20 @@ export default function GuidedDiscoveryPanel({
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
 
+  const clearDrafts = (questionIds: string[]) => {
+    setDraftAnswers(prev => Object.fromEntries(
+      Object.entries(prev).filter(([id]) => !questionIds.includes(id)),
+    ));
+    setDispositions(prev => Object.fromEntries(
+      Object.entries(prev).filter(([id]) => !questionIds.includes(id)),
+    ));
+  };
+
+  const setAnswer = (questionId: string, value: unknown) => {
+    setDraftAnswers(prev => ({ ...prev, [questionId]: value }));
+    setDispositions(prev => ({ ...prev, [questionId]: 'answered' }));
+  };
+
   const loadAll = useCallback(async () => {
     setLoading(true);
     setError('');
@@ -122,6 +136,7 @@ export default function GuidedDiscoveryPanel({
         turn_id: targetTurn.turn_id,
         answers,
       });
+      clearDrafts(answers.map(answer => answer.question_id));
       if (res.invalidations?.length) {
         setInvalidations(prev => [...res.invalidations!, ...prev]);
       }
@@ -142,8 +157,9 @@ export default function GuidedDiscoveryPanel({
     try {
       const res = await api.projects.editDiscoveryAnswer(project.project_id, q.question_id, {
         answer_value: draftAnswers[q.question_id] ?? q.answer_value,
-        disposition: dispositions[q.question_id] ?? 'answered',
+        disposition: dispositions[q.question_id] ?? q.disposition ?? 'answered',
       });
+      clearDrafts([q.question_id]);
       if (res.invalidations?.length) {
         setInvalidations(prev => [...res.invalidations!, ...prev]);
         setNotice(`Answer updated with ${res.invalidations.length} downstream invalidation(s).`);
@@ -213,6 +229,9 @@ export default function GuidedDiscoveryPanel({
 
   const canReopen = ['Completed', 'Paused', 'Cancelled'].includes(project.lifecycle_status);
   const currentStepIdx = LIFECYCLE_STEPS.indexOf(project.lifecycle_status);
+  const blockingQuestions = turns.flatMap(turn => turn.questions).filter(
+    q => q.importance === 'blocking' && q.disposition !== 'answered' && q.disposition !== 'recommended_accepted',
+  );
 
   return (
     <div style={{ display: 'grid', gap: 16 }}>
@@ -341,6 +360,18 @@ export default function GuidedDiscoveryPanel({
                   <li key={i}>{b}</li>
                 ))}
               </ul>
+              {blockingQuestions.length > 0 && (
+                <ul style={{ margin: '8px 0 0', paddingLeft: 18, fontSize: 12, color: '#fecdd3' }}>
+                  {blockingQuestions.map(q => (
+                    <li key={q.question_id}>{q.prompt} ({q.disposition ?? 'unanswered'})</li>
+                  ))}
+                </ul>
+              )}
+              {readiness.contradiction_count > 0 && (
+                <p style={{ margin: '8px 0 0', fontSize: 12, color: '#fecdd3' }}>
+                  Review contradiction details and any invalid findings in the Requirements tab.
+                </p>
+              )}
             </div>
           )}
         </div>
@@ -437,7 +468,7 @@ export default function GuidedDiscoveryPanel({
                         {q.question_type === 'single_select' && q.options ? (
                           <select
                             value={String(currentVal)}
-                            onChange={e => setDraftAnswers(prev => ({ ...prev, [q.question_id]: e.target.value }))}
+                            onChange={e => setAnswer(q.question_id, e.target.value)}
                             style={{ width: '100%', marginBottom: 8 }}
                           >
                             <option value="">Select an option...</option>
@@ -457,7 +488,7 @@ export default function GuidedDiscoveryPanel({
                                     checked={checked}
                                     onChange={() => {
                                       const next = checked ? arr.filter(x => x !== opt) : [...arr, opt];
-                                      setDraftAnswers(prev => ({ ...prev, [q.question_id]: next }));
+                                      setAnswer(q.question_id, next);
                                     }}
                                   />
                                   {opt}
@@ -473,7 +504,7 @@ export default function GuidedDiscoveryPanel({
                                 type="button"
                                 className={currentVal === choice ? 'primary-button' : 'secondary-button'}
                                 style={{ padding: '5px 12px', fontSize: 12 }}
-                                onClick={() => setDraftAnswers(prev => ({ ...prev, [q.question_id]: choice }))}
+                                onClick={() => setAnswer(q.question_id, choice)}
                               >
                                 {choice}
                               </button>
@@ -483,7 +514,7 @@ export default function GuidedDiscoveryPanel({
                           <input
                             type="number"
                             value={String(currentVal)}
-                            onChange={e => setDraftAnswers(prev => ({ ...prev, [q.question_id]: Number(e.target.value) }))}
+                            onChange={e => setAnswer(q.question_id, Number(e.target.value))}
                             style={{ width: '100%', marginBottom: 8 }}
                           />
                         ) : q.question_type === 'file_attachment' ? (
@@ -493,7 +524,7 @@ export default function GuidedDiscoveryPanel({
                               const file = e.target.files?.[0];
                               if (file) {
                                 const text = await file.text();
-                                setDraftAnswers(prev => ({ ...prev, [q.question_id]: `${file.name}: ${text.slice(0, 500)}` }));
+                                setAnswer(q.question_id, `${file.name}: ${text.slice(0, 500)}`);
                               }
                             }}
                             style={{ marginBottom: 8 }}
@@ -502,7 +533,7 @@ export default function GuidedDiscoveryPanel({
                           <textarea
                             rows={2}
                             value={typeof currentVal === 'string' ? currentVal : JSON.stringify(currentVal)}
-                            onChange={e => setDraftAnswers(prev => ({ ...prev, [q.question_id]: e.target.value }))}
+                            onChange={e => setAnswer(q.question_id, e.target.value)}
                             placeholder={q.question_type === 'ranked' ? 'Enter ranked preferences...' : 'Enter your answer...'}
                             style={{ width: '100%', marginBottom: 8 }}
                           />

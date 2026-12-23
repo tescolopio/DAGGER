@@ -48,6 +48,8 @@ export default function KnowledgeModelView({ projectId }: { projectId: string })
   const [newTitle, setNewTitle] = useState('');
   const [newDesc, setNewDesc] = useState('');
   const [newMvp, setNewMvp] = useState(true);
+  const [dismissingId, setDismissingId] = useState<string | null>(null);
+  const [dismissalReason, setDismissalReason] = useState('');
 
   const loadAll = useCallback(async () => {
     setLoading(true);
@@ -103,6 +105,26 @@ export default function KnowledgeModelView({ projectId }: { projectId: string })
       await loadAll();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to update knowledge item.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDismissFinding = async (item: KnowledgeItem) => {
+    const reason = dismissalReason.trim();
+    if (!reason) return;
+    setBusy(true);
+    setError('');
+    try {
+      await api.projects.updateKnowledgeItem(projectId, item.knowledge_id, {
+        validation_status: 'rejected',
+        description: `${item.description}\n\nDismissed as invalid by user: ${reason}`,
+      });
+      setDismissingId(null);
+      setDismissalReason('');
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to dismiss finding.');
     } finally {
       setBusy(false);
     }
@@ -249,6 +271,32 @@ export default function KnowledgeModelView({ projectId }: { projectId: string })
                       <Check size={12} /> Approve
                     </button>
                   )}
+                  {item.kind === 'risk' && (item.contradicts?.length ?? 0) > 0 && (
+                    item.validation_status === 'rejected' ? (
+                      <button
+                        type="button"
+                        className="secondary-button"
+                        style={{ padding: '4px 10px', fontSize: 11 }}
+                        disabled={busy}
+                        onClick={() => void handleUpdate(item.knowledge_id, { validation_status: 'needs_review' })}
+                      >
+                        Restore finding
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="secondary-button"
+                        style={{ padding: '4px 10px', fontSize: 11 }}
+                        disabled={busy}
+                        onClick={() => {
+                          setDismissingId(item.knowledge_id);
+                          setDismissalReason('');
+                        }}
+                      >
+                        Dismiss invalid finding
+                      </button>
+                    )
+                  )}
                   {item.provenance !== 'deferred' && (
                     <button
                       type="button"
@@ -262,6 +310,37 @@ export default function KnowledgeModelView({ projectId }: { projectId: string })
                   )}
                 </div>
               </div>
+              {dismissingId === item.knowledge_id && (
+                <div style={{ display: 'grid', gap: 8, marginTop: 12 }}>
+                  <label htmlFor={`dismiss-${item.knowledge_id}`} style={{ fontSize: 12 }}>
+                    Explain why this finding is invalid. Confirming dismisses its contradiction blockers.
+                  </label>
+                  <textarea
+                    id={`dismiss-${item.knowledge_id}`}
+                    value={dismissalReason}
+                    onChange={event => setDismissalReason(event.target.value)}
+                    rows={2}
+                  />
+                  <div style={{ display: 'flex', gap: 8 }}>
+                    <button
+                      type="button"
+                      className="secondary-button"
+                      disabled={busy}
+                      onClick={() => { setDismissingId(null); setDismissalReason(''); }}
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      className="primary-button"
+                      disabled={busy || !dismissalReason.trim()}
+                      onClick={() => void handleDismissFinding(item)}
+                    >
+                      Confirm dismissal
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           ))}
         </div>

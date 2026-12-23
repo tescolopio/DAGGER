@@ -769,7 +769,17 @@ class ProjectLifecycleStore(SemanticReviewStoreMixin):
             (project_id,),
         ) as cursor:
             rows = await cursor.fetchall()
-        return [DiscoveryTurn.model_validate_json(r[0]) for r in rows]
+        questions = {
+            question.question_id: question
+            for question in await self.list_discovery_questions(project_id)
+        }
+        turns = [DiscoveryTurn.model_validate_json(r[0]) for r in rows]
+        return [
+            turn.model_copy(update={
+                "questions": [questions.get(question.question_id, question) for question in turn.questions]
+            })
+            for turn in turns
+        ]
 
     async def list_discovery_questions(self, project_id: str) -> list[DiscoveryQuestion]:
         conn = await self._conn()

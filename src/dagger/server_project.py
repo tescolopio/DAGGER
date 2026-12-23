@@ -644,11 +644,21 @@ def create_project_router(
         questions = await db.projects.list_discovery_questions(project_id)
         knowledge = await db.projects.list_knowledge_items(project_id)
         result = discovery.process_answers(proj, questions, knowledge, [ans])
+        if not result["updated_questions"]:
+            raise HTTPException(status_code=404, detail="DiscoveryQuestion not found")
+        question = result["updated_questions"][0]
+        sanitized_answer = DiscoveryAnswerInput(
+            question_id=question.question_id,
+            disposition=question.disposition or "answered",
+            answer_value=question.answer_value,
+            answer_notes=question.answer_notes,
+            delegated_to=question.delegated_to,
+        )
         inv_q_ids = [
             qid for inv in result["invalidations"] for qid in inv.affected_question_ids
         ]
         edited, invalidated = await db.projects.edit_discovery_answer(
-            project_id, question_id, ans, invalidate_question_ids=inv_q_ids
+            project_id, question_id, sanitized_answer, invalidate_question_ids=inv_q_ids
         )
         for ki in result["upserted_knowledge"]:
             await db.projects.upsert_knowledge_item(ki)

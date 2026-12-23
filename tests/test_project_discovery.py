@@ -5,12 +5,15 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from dagger.agents.project_discovery import DISCOVERY_TOPICS, ProjectDiscoveryEngine
+from dagger.db import DatabaseManager
 from dagger.project_schema import (
     DiscoveryAnswerInput,
     DiscoveryQuestion,
+    DiscoveryTurn,
     KnowledgeItem,
     ProjectRecord,
     UserDecisionItem,
@@ -258,6 +261,53 @@ def test_contradictions_and_readiness_hard_gates() -> None:
     assert "score =" in ra.score_formula_explanation
 
 
+def test_rejected_contradiction_findings_no_longer_block_readiness() -> None:
+    engine = ProjectDiscoveryEngine()
+    project = ProjectRecord(name="Readiness")
+    requirement = KnowledgeItem(
+        project_id=project.project_id,
+        ref_code="REQ-001",
+        kind="requirement",
+        title="Track inventory",
+        mvp=True,
+    )
+    finding = KnowledgeItem(
+        project_id=project.project_id,
+        ref_code="REQ-002",
+        kind="risk",
+        title="Potential contradiction",
+        contradicts=["REQ-001"],
+        validation_status="needs_review",
+    )
+
+    before = engine.compute_readiness(project, [], [requirement, finding], [])
+    assert before.contradiction_count == 1
+    assert before.ready_for_planning is False
+
+    rejected = finding.model_copy(update={"validation_status": "rejected"})
+    after = engine.compute_readiness(project, [], [requirement, rejected], [])
+    assert after.contradiction_count == 0
+    assert after.ready_for_planning is True
+
+
+def test_rejecting_one_contradiction_keeps_other_findings_open() -> None:
+    engine = ProjectDiscoveryEngine()
+    project = ProjectRecord(name="Readiness")
+    requirement = KnowledgeItem(project_id=project.project_id, ref_code="REQ-001", kind="requirement", title="Track inventory")
+    dismissed = KnowledgeItem(
+        project_id=project.project_id, ref_code="REQ-002", kind="risk", title="Dismissed finding",
+        validation_status="rejected", contradicts=["REQ-001"],
+    )
+    unresolved = KnowledgeItem(
+        project_id=project.project_id, ref_code="REQ-003", kind="risk", title="Open finding",
+        validation_status="needs_review", contradicts=["REQ-001"],
+    )
+
+    readiness = engine.compute_readiness(project, [], [requirement, dismissed, unresolved], [])
+    assert readiness.contradiction_count == 1
+    assert readiness.ready_for_planning is False
+
+
 def test_readiness_for_planning_does_not_require_development_authorization() -> None:
     engine = ProjectDiscoveryEngine()
     proj = ProjectRecord(name="Ready To Plan", development_authorized=False)
@@ -280,6 +330,102 @@ def test_readiness_for_planning_does_not_require_development_authorization() -> 
     assert readiness.ready_for_planning is True
     assert "Development not yet authorized" not in readiness.blockers
     assert proj.development_authorized is False
+
+
+def test_edited_discovery_answer_uses_inferred_disposition_and_redaction(
+    tmp_path: Path, login_as_test_owner
+) -> None:
+    app, client = _make_client(tmp_path)
+    with client:
+        login_as_test_owner(client, app)
+        project = client.post(
+            "/api/projects",
+            json={"name": "Editing", "setup_mode": "guided_discovery", "ai_mode": "ASSISTED_TEMPLATE"},
+        )
+        assert project.status_code == 201
+        project_id = project.json()["project"]["project_id"]
+        response = client.post(f"/api/projects/{project_id}/discovery/turns", json={})
+        assert response.status_code == 200
+        question_id = response.json()["turn"]["questions"][0]["question_id"]
+        edited = client.patch(
+            f"/api/projects/{project_id}/discovery/questions/{question_id}",
+            json={"disposition": "answered", "answer_value": "I don't know; token sk-ant-1234567890abcdef1234567890"},
+        )
+        assert edited.status_code == 200
+        assert edited.json()["question"]["disposition"] == "unknown"
+        assert "sk-ant-" not in str(edited.json())
+        discovery = client.get(f"/api/projects/{project_id}/discovery").json()
+        stored = next(q for q in discovery["questions"] if q["question_id"] == question_id)
+        assert stored["disposition"] == "unknown"
+        assert "sk-ant-" not in str(discovery)
+
+
+def test_dismissed_finding_stops_blocking_and_can_be_restored(
+    tmp_path: Path, login_as_test_owner
+) -> None:
+    app, client = _make_client(tmp_path)
+    with client:
+        login_as_test_owner(client, app)
+        project = client.post(
+            "/api/projects",
+            json={"name": "Findings", "setup_mode": "manual_planning", "ai_mode": "MANUAL"},
+        )
+        assert project.status_code == 201
+        project_id = project.json()["project"]["project_id"]
+        requirement = client.post(
+            f"/api/projects/{project_id}/knowledge",
+            json={"kind": "requirement", "title": "Track inventory", "validation_status": "approved"},
+        )
+        assert requirement.status_code == 201
+        finding = client.post(
+            f"/api/projects/{project_id}/knowledge",
+            json={
+                "kind": "risk", "title": "Potential contradiction",
+                "validation_status": "needs_review", "contradicts": [requirement.json()["ref_code"]],
+            },
+        )
+        assert finding.status_code == 201
+        item_url = f"/api/projects/{project_id}/knowledge/{finding.json()['knowledge_id']}"
+        readiness_url = f"/api/projects/{project_id}/readiness"
+        assert client.get(readiness_url).json()["contradiction_count"] == 1
+
+        rejected = client.patch(item_url, json={"validation_status": "rejected", "description": "Dismissed: not a conflict"})
+        assert rejected.status_code == 200
+        assert client.get(readiness_url).json()["contradiction_count"] == 0
+        assert client.get(f"/api/projects/{project_id}/knowledge/contradictions").json()["contradictions"] == []
+
+        restored = client.patch(item_url, json={"validation_status": "needs_review"})
+        assert restored.status_code == 200
+        assert client.get(readiness_url).json()["contradiction_count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_discovery_turns_reflect_invalidated_question_states(tmp_path: Path) -> None:
+    async with DatabaseManager(tmp_path / "discovery.db", seed_path=False) as db:
+        project, _, _ = await db.projects.create_project("Discovery", create_setup=False)
+        first = DiscoveryQuestion(
+            project_id=project.project_id, session_id="session", turn_index=1,
+            prompt="First question", disposition="answered", answer_value="First answer",
+        )
+        later = DiscoveryQuestion(
+            project_id=project.project_id, session_id="session", turn_index=2,
+            prompt="Later question", disposition="answered", answer_value="Later answer",
+        )
+        for question in (first, later):
+            await db.projects.save_discovery_turn(DiscoveryTurn(
+                project_id=project.project_id, session_id="session",
+                turn_index=question.turn_index, questions=[question],
+            ))
+        await db.projects.edit_discovery_answer(
+            project.project_id,
+            first.question_id,
+            DiscoveryAnswerInput(question_id=first.question_id, answer_value="Changed"),
+            invalidate_question_ids=[later.question_id],
+        )
+
+        turns = await db.projects.list_discovery_turns(project.project_id)
+        assert turns[1].questions[0].disposition == "revisited"
+        assert turns[1].questions[0].invalidated_by == first.question_id
 
 
 def test_persistence_across_restart_and_secret_redaction_in_audit(

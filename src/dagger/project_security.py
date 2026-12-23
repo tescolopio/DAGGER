@@ -453,6 +453,7 @@ def detect_requirement_contradictions(items: list[Any]) -> list[dict[str, str]]:
         it
         for it in items
         if str(_get_field(it, "status", "") or "").lower() != "rejected"
+        and str(_get_field(it, "validation_status", "") or "").lower() != "rejected"
         and str(_get_field(it, "provenance", "") or "").lower() != "rejected"
     ]
 
