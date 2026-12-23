@@ -545,6 +545,7 @@ class ProjectDiscoveryEngine:
         first_knowledge_ref_code: str | None = None,
         generation_provenance: ProjectAIGenerationProvenance | None = None,
         decisions: list[UserDecisionItem] | None = None,
+        next_turn_index: int | None = None,
     ) -> tuple[DiscoveryTurn, list[KnowledgeItem], list[str]]:
         """Generate 3-5 adaptive, non-repeated discovery questions for the next turn."""
         warnings: list[str] = []
@@ -553,7 +554,7 @@ class ProjectDiscoveryEngine:
         if model_response is not None:
             if generation_provenance is None or generation_provenance.source != "provider_model":
                 raise ValueError("AI discovery requires provider execution provenance")
-            turn_index = max((q.turn_index for q in existing_questions), default=0) + 1
+            turn_index = next_turn_index or max((q.turn_index for q in existing_questions), default=0) + 1
             questions = [
                 DiscoveryQuestion(
                     project_id=project.project_id,
@@ -671,7 +672,7 @@ class ProjectDiscoveryEngine:
 
         answered_prompts = {q.prompt for q in existing_questions if q.disposition is not None}
         open_prompts = {q.prompt for q in existing_questions if q.disposition is None}
-        turn_index = max((q.turn_index for q in existing_questions), default=0) + 1
+        turn_index = next_turn_index or max((q.turn_index for q in existing_questions), default=0) + 1
 
         selected_specs: list[DiscoveryTopicSpec] = []
         for spec in DISCOVERY_TOPICS:

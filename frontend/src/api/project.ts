@@ -62,16 +62,14 @@ export const projectApi = {
     request<{ turns: DiscoveryTurn[]; invalidations?: DiscoveryInvalidation[] }>(
       `/api/projects/${encodeURIComponent(projectId)}/discovery`,
     ),
-  startDiscoveryTurn: async (projectId: string, payload?: { context?: string; focus_area?: string }) => {
-    const res = await request<{ turn: DiscoveryTurn; extracted_knowledge?: unknown[]; warnings?: string[] }>(
+  startDiscoveryTurn: (projectId: string, payload?: { user_message?: string }) =>
+    request<{ turn: DiscoveryTurn; extracted_knowledge?: unknown[]; warnings?: string[] }>(
       `/api/projects/${encodeURIComponent(projectId)}/discovery/turns`,
       {
         method: 'POST',
         body: JSON.stringify(payload ?? {}),
       },
-    );
-    return res.turn;
-  },
+    ),
   submitDiscoveryAnswers: (projectId: string, payload: { turn_id?: string; answers: DiscoveryAnswerInput[] }) =>
     request<{ turn?: DiscoveryTurn; invalidations?: DiscoveryInvalidation[]; readiness?: ReadinessAssessment }>(
       `/api/projects/${encodeURIComponent(projectId)}/discovery/answers`,

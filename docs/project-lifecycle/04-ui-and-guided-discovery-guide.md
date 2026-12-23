@@ -61,6 +61,13 @@ available.
   questions; assisted-template turns use the fixed discovery catalog. Supported
   input types include `free_text`, `single_select`, `multi_select`, `yes_no`,
   `numeric`, `ranked`, and `file_attachment`.
+- **Discuss discovery with AI**: In `AI_DRIVEN` mode, enter a message and
+  select **Ask AI about discovery**, or leave it blank to request follow-up
+  questions. The authorized provider receives discovery context, including
+  unresolved questions and findings, and the conversation is saved with the
+  turn. Review the response and explicitly edit an earlier answer or review a
+  finding to record a decision; conversation alone does not clear blockers,
+  approve requirements, or authorize development.
 - **Dispositions**: Every question supports direct answering or quick dispositions: *Use recommendation*, *Decide from my infrastructure*, *Defer to later release*, *I don't know* (recorded as `working_assumption`, never promoted to `user_explicit`), *Explain options*, and *Edit answer*.
 - **Edit Invalidation**: Editing a previously answered question surfaces `DiscoveryInvalidation` alerts for any affected knowledge items, plans, or work items.
 - **Readiness Transparency**: `ReadinessAssessment` displays the numeric score, `score_formula_explanation`, counts (`blocking`, `important`, `optional`, `deferred`), unresolved blockers, and an **Approve Documented Assumptions** action.

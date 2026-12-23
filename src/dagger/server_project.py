@@ -100,17 +100,21 @@ def create_project_router(
         *,
         user_message: Any = None,
         attachments: Any = None,
-    ) -> tuple[dict[str, Any], list[str]]:
+    ) -> tuple[dict[str, Any], list[str], str]:
         warnings: list[str] = []
         if user_message is not None and not isinstance(user_message, str):
             raise HTTPException(status_code=422, detail="user_message must be a string")
+        if isinstance(user_message, str) and len(user_message) > 12000:
+            raise HTTPException(status_code=422, detail="user_message must be at most 12000 characters")
         safe_message = ""
+        safe_message_body = ""
         if user_message:
             redacted, was_redacted = redact_sensitive_text(user_message)
             if was_redacted:
                 warnings.append("Sensitive tokens in user message were redacted.")
             sanitized = sanitize_imported_content(redacted, source_label="user_message")
             safe_message = sanitized["sanitized_text"]
+            safe_message_body = sanitized["sanitized_body"]
             warnings.extend(sanitized["warnings"])
 
         if attachments is None:
@@ -140,6 +144,7 @@ def create_project_router(
 
         turns = await db.projects.list_discovery_turns(project.project_id)
         decisions = await db.projects.list_decisions(project.project_id)
+        readiness = discovery.compute_readiness(project, questions, knowledge, decisions)
         answered_dimensions = {
             question.dimension
             for question in questions
@@ -175,6 +180,7 @@ def create_project_router(
                 "previous_turns": [
                     {
                         "turn_index": turn.turn_index,
+                        "user_message": turn.user_message,
                         "assistant_summary": turn.assistant_summary,
                         "questions_and_answers": [
                             {
@@ -189,6 +195,12 @@ def create_project_router(
                         ],
                     }
                     for turn in turns
+                ],
+                "readiness": readiness.model_dump(mode="json"),
+                "unresolved_questions": [
+                    question.model_dump(mode="json")
+                    for question in questions
+                    if question.disposition not in {"answered", "recommended_accepted"}
                 ],
                 "confirmed_requirements": [
                     item.model_dump(mode="json")
@@ -224,10 +236,16 @@ def create_project_router(
                         "Only reference existing knowledge ref_code values in the supplied context; "
                         "do not invent references. Return no contradiction when references are unknown."
                     ),
-                    "questions": "Do not repeat questions from earlier turns.",
+                    "questions": (
+                        "Prioritize unresolved blocking questions, findings, and decisions. "
+                        "Ask focused follow-up questions without repeating earlier prompts verbatim. "
+                        "Explain when the user must edit an earlier answer or review a finding; "
+                        "do not claim a blocker has been resolved without persisted evidence."
+                    ),
                 },
             },
             warnings,
+            safe_message_body,
         )
 
     async def _record_ai_failure(db: Any, project_id: str, operation: str, exc: Exception) -> None:
@@ -445,6 +463,11 @@ def create_project_router(
         setup = await db.projects.get_active_setup(project_id)
         session_id = setup.session_id if setup else f"session-{project_id}"
         questions = await db.projects.list_discovery_questions(project_id)
+        existing_turns = await db.projects.list_discovery_turns(project_id)
+        next_turn_index = max(
+            max((question.turn_index for question in questions), default=0),
+            max((turn.turn_index for turn in existing_turns), default=0),
+        ) + 1
         knowledge = await db.projects.list_knowledge_items(project_id)
         body = payload or {}
         if proj.ai_mode == "ASSISTED_TEMPLATE":
@@ -456,6 +479,7 @@ def create_project_router(
                 user_message=body.get("user_message"),
                 attachments=body.get("attachments"),
                 dynamic_control_plane=get_control_plane(),
+                next_turn_index=next_turn_index,
             )
             turn = turn.model_copy(
                 update={
@@ -466,7 +490,7 @@ def create_project_router(
                     )
                 }
             )
-            await db.projects.save_discovery_turn(turn)
+            turn = await db.projects.save_discovery_turn(turn)
             for item in extracted:
                 await db.projects.upsert_knowledge_item(item)
             outstanding_blockers: list[str] = []
@@ -475,7 +499,7 @@ def create_project_router(
                 exc = ProjectAIExecutionError("Project AI executor is unavailable")
                 await _record_ai_failure(db, project_id, "discovery", exc)
                 raise HTTPException(status_code=503, detail=str(exc)) from exc
-            context, warnings = await _discovery_context(
+            context, warnings, safe_message_body = await _discovery_context(
                 db,
                 proj,
                 questions,
@@ -576,9 +600,11 @@ def create_project_router(
                 first_knowledge_ref_code=first_ref,
                 generation_provenance=provenance,
                 decisions=decisions,
+                next_turn_index=next_turn_index,
             )
+            turn = turn.model_copy(update={"user_message": safe_message_body})
             warnings.extend(engine_warnings)
-            await db.projects.save_discovery_turn(turn)
+            turn = await db.projects.save_discovery_turn(turn)
             for item in extracted:
                 await db.projects.upsert_knowledge_item(item)
             outstanding_blockers = response.outstanding_blockers

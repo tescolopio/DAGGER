@@ -51,6 +51,7 @@ export default function GuidedDiscoveryPanel({
   const [draftAnswers, setDraftAnswers] = useState<Record<string, unknown>>({});
   const [dispositions, setDispositions] = useState<Record<string, DiscoveryAnswerDisposition>>({});
   const [editingQuestionId, setEditingQuestionId] = useState<string | null>(null);
+  const [userMessage, setUserMessage] = useState('');
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -97,9 +98,16 @@ export default function GuidedDiscoveryPanel({
     setError('');
     setNotice('');
     try {
-      const turn = await api.projects.startDiscoveryTurn(project.project_id);
-      setTurns(prev => [...prev, turn]);
-      setNotice(`Generated ${turn.questions.length} new discovery questions.`);
+      const res = await api.projects.startDiscoveryTurn(
+        project.project_id,
+        project.ai_mode === 'AI_DRIVEN' ? { user_message: userMessage.trim() } : undefined,
+      );
+      setUserMessage('');
+      await loadAll();
+      const summary = res.turn.questions.length
+        ? `Generated ${res.turn.questions.length} discovery question(s).`
+        : 'No new discovery questions were generated; review the AI response below.';
+      setNotice([summary, ...(res.warnings ?? [])].join(' '));
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not start discovery turn.');
     } finally {
@@ -393,6 +401,34 @@ export default function GuidedDiscoveryPanel({
         </div>
       )}
 
+      {project.ai_mode === 'AI_DRIVEN' && (
+        <div className="panel" style={{ padding: 16, display: 'grid', gap: 8 }}>
+          <label htmlFor="discovery-message" style={{ fontSize: 13, fontWeight: 600 }}>
+            Discuss discovery with AI
+          </label>
+          <p style={{ fontSize: 12, color: '#9c9eab', margin: 0 }}>
+            Ask about missing information or conflicting findings. The AI uses the project&apos;s
+            authorized provider; sending a message does not approve changes or clear blockers.
+            Edit an earlier answer or review a finding to record your decision.
+          </p>
+          <textarea
+            id="discovery-message"
+            rows={3}
+            maxLength={12000}
+            value={userMessage}
+            onChange={event => setUserMessage(event.target.value)}
+            placeholder="What would you like to clarify? Leave blank to request follow-up questions."
+            disabled={busy}
+          />
+          <div>
+            <button type="button" className="primary-button" onClick={() => void handleStartTurn()} disabled={busy || loading}>
+              {busy ? <LoaderCircle size={14} className="spin" /> : <Sparkles size={14} />}
+              Ask AI about discovery
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Discovery Turns */}
       {loading ? (
         <div className="panel" style={{ padding: 24, display: 'flex', alignItems: 'center', gap: 10, color: '#9c9eab' }}>
@@ -405,10 +441,10 @@ export default function GuidedDiscoveryPanel({
               ? 'Manual mode is active. Add requirements and work items directly; no discovery template will be generated.'
               : 'No discovery questions generated yet. Start a discovery turn using the selected operating mode.'}
           </p>
-          {project.ai_mode !== 'MANUAL' && (
+          {project.ai_mode === 'ASSISTED_TEMPLATE' && (
             <button type="button" className="primary-button" onClick={() => void handleStartTurn()} disabled={busy}>
               {busy && <LoaderCircle size={14} className="spin" />}
-              {project.ai_mode === 'AI_DRIVEN' ? 'Start AI Discovery' : 'Start Template Discovery'}
+              Start Template Discovery
             </button>
           )}
         </div>
@@ -417,8 +453,17 @@ export default function GuidedDiscoveryPanel({
           <div key={turn.turn_id} className="panel" style={{ padding: 16 }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
               <h3 style={{ fontSize: 14 }}>Turn {turn.turn_index}</h3>
-              {turn.assistant_summary && <span style={{ fontSize: 12, color: '#8d8e9a' }}>{turn.assistant_summary}</span>}
             </div>
+            {turn.user_message && (
+              <p style={{ fontSize: 12, whiteSpace: 'pre-wrap', color: '#d3c8ff' }}>
+                <strong>You:</strong> {turn.user_message}
+              </p>
+            )}
+            {turn.assistant_summary && (
+              <p style={{ fontSize: 12, whiteSpace: 'pre-wrap', color: '#d1d5db', marginBottom: 12 }}>
+                <strong>Assistant:</strong> {turn.assistant_summary}
+              </p>
+            )}
             {turn.generation_provenance && (
               <p style={{ fontSize: 11, color: '#8d8e9a', margin: '-4px 0 12px' }}>
                 {turn.generation_provenance.source === 'provider_model'
@@ -601,14 +646,16 @@ export default function GuidedDiscoveryPanel({
               >
                 <Send size={13} /> Submit Answers
               </button>
-              <button
-                type="button"
-                className="primary-button"
-                onClick={() => void handleStartTurn()}
-                disabled={busy}
-              >
-                Next Questions <ChevronRight size={14} />
-              </button>
+              {project.ai_mode === 'ASSISTED_TEMPLATE' && (
+                <button
+                  type="button"
+                  className="primary-button"
+                  onClick={() => void handleStartTurn()}
+                  disabled={busy}
+                >
+                  Next Questions <ChevronRight size={14} />
+                </button>
+              )}
             </div>
           </div>
         ))

@@ -306,6 +306,13 @@ async def execute_project_ai(
         "You are DAGGER's independent requirements reviewer. Assess every MVP requirement against all ten "
         "assessment dimensions, distinguishing documentation deliverables from implementation. "
         if operation == "semantic_review"
+        else (
+            "You are DAGGER's project discovery assistant. Communicate with the user to clarify "
+            "unresolved project questions, conflicting findings, and decisions. Prioritize blockers, "
+            "ask focused follow-up questions, and explain necessary user actions. "
+            "Do not claim unanswered questions or findings are resolved merely because they were discussed. "
+        )
+        if operation == "discovery"
         else "You are DAGGER's project discovery and planning assistant. "
     )
     prompt_prefix = (

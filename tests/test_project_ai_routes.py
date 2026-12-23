@@ -197,6 +197,196 @@ async def test_ai_discovery_persists_model_questions_and_unapproved_requirements
         assert all(item.validation_status != "approved" for item in ai_items)
 
 
+async def test_ai_discovery_follow_up_persists_user_message_and_unresolved_context(
+    project_client,
+) -> None:
+    db, _ = project_client
+    calls: list[dict] = []
+
+    async def execute(**kwargs):
+        calls.append(kwargs)
+        index = len(calls)
+        return ProjectAIExecution(
+            response=DiscoveryModelResponse(
+                assistant_message="Let's clarify the remaining inventory decisions.",
+                questions=[
+                    DiscoveryQuestionProposal(
+                        prompt=f"Which storage approach should we use for follow-up {index}?",
+                        importance="blocking",
+                        dimension="technical_feasibility",
+                        rationale="The storage choice affects the plan.",
+                    )
+                ],
+                recommended_next_action="Answer the question before planning.",
+            ),
+            provenance=_provenance("discovery", str(index)),
+        )
+
+    async def publish_event(_: dict) -> None:
+        return None
+
+    app = FastAPI()
+    app.include_router(create_project_router(lambda: db, lambda: None, publish_event, execute))
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://localhost") as client:
+        project = await _create_project(client)
+        project_id = project["project"]["project_id"]
+        session_id = project["setup_session"]["session_id"]
+        unknown = DiscoveryQuestion(
+            project_id=project_id,
+            session_id=session_id,
+            prompt="What storage hardware is available?",
+            importance="blocking",
+            disposition="unknown",
+            answer_value="I don't know",
+        )
+        await db.projects.save_discovery_turn(
+            DiscoveryTurn(project_id=project_id, session_id=session_id, questions=[unknown])
+        )
+        req = KnowledgeItem(
+            project_id=project_id, ref_code="REQ-001", kind="requirement",
+            title="Track inventory locally", validation_status="approved",
+        )
+        finding = KnowledgeItem(
+            project_id=project_id, ref_code="REQ-002", kind="risk",
+            title="Potential storage conflict", validation_status="needs_review",
+            contradicts=["REQ-001"],
+        )
+        await db.projects.upsert_knowledge_item(req)
+        await db.projects.upsert_knowledge_item(finding)
+
+        first = await client.post(
+            f"/api/projects/{project_id}/discovery/turns",
+            json={"user_message": "Help me resolve the storage question and conflict."},
+        )
+        assert first.status_code == 200, first.text
+        context = calls[0]["structured_context"]
+        assert context["readiness"]["ready_for_planning"] is False
+        assert context["unresolved_questions"][0]["question_id"] == unknown.question_id
+        assert context["unresolved_questions"][0]["disposition"] == "unknown"
+        assert context["unresolved_contradictions"][0]["item_a"] == "REQ-002"
+        assert first.json()["turn"]["user_message"] == "Help me resolve the storage question and conflict."
+        assert first.json()["turn"]["generation_provenance"]["source"] == "provider_model"
+        stored = await db.projects.list_knowledge_items(project_id)
+        assert next(item for item in stored if item.ref_code == "REQ-002").validation_status == "needs_review"
+
+        second = await client.post(
+            f"/api/projects/{project_id}/discovery/turns",
+            json={"user_message": "What choices do I have?"},
+        )
+        assert second.status_code == 200, second.text
+        history = calls[1]["structured_context"]["previous_turns"]
+        assert history[-1]["user_message"] == "Help me resolve the storage question and conflict."
+        discovery = await client.get(f"/api/projects/{project_id}/discovery")
+        assert discovery.json()["turns"][-1]["user_message"] == "What choices do I have?"
+
+
+async def test_ai_discovery_follow_up_redacts_user_message_before_persistence(project_client) -> None:
+    db, _ = project_client
+    calls: list[dict] = []
+
+    async def execute(**kwargs):
+        calls.append(kwargs)
+        return ProjectAIExecution(
+            response=DiscoveryModelResponse(
+                assistant_message="Let's discuss storage.",
+                questions=[],
+                recommended_next_action="Review the storage requirement.",
+            ),
+            provenance=_provenance("discovery", "redacted"),
+        )
+
+    async def publish_event(_: dict) -> None:
+        return None
+
+    app = FastAPI()
+    app.include_router(create_project_router(lambda: db, lambda: None, publish_event, execute))
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://localhost") as client:
+        project = await _create_project(client)
+        project_id = project["project"]["project_id"]
+        fake_secret = "sk-ant-1234567890abcdef1234567890"
+        response = await client.post(
+            f"/api/projects/{project_id}/discovery/turns",
+            json={"user_message": f"Please help; token {fake_secret}"},
+        )
+        assert response.status_code == 200, response.text
+        assert fake_secret not in calls[0]["structured_context"]["user_message"]
+        assert fake_secret not in response.json()["turn"]["user_message"]
+        assert "[REDACTED]" in response.json()["turn"]["user_message"]
+        assert fake_secret not in str((await client.get(f"/api/projects/{project_id}/discovery")).json())
+        assert response.json()["warnings"]
+
+
+async def test_ai_discovery_rejects_invalid_follow_up_before_execution(project_client) -> None:
+    db, _ = project_client
+    calls = 0
+
+    async def execute(**kwargs):
+        nonlocal calls
+        calls += 1
+        raise AssertionError("Invalid input must not invoke a provider")
+
+    async def publish_event(_: dict) -> None:
+        return None
+
+    app = FastAPI()
+    app.include_router(create_project_router(lambda: db, lambda: None, publish_event, execute))
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://localhost") as client:
+        project = await _create_project(client)
+        url = f"/api/projects/{project['project']['project_id']}/discovery/turns"
+        for message in (123, "x" * 12001):
+            response = await client.post(url, json={"user_message": message})
+            assert response.status_code == 422
+        assert calls == 0
+
+
+async def test_ai_follow_up_turns_with_no_questions_have_distinct_indices(project_client) -> None:
+    db, _ = project_client
+    calls = 0
+
+    async def execute(**kwargs):
+        nonlocal calls
+        calls += 1
+        return ProjectAIExecution(
+            response=DiscoveryModelResponse(
+                assistant_message=f"Response {calls}.",
+                questions=[] if calls < 3 else [
+                    DiscoveryQuestionProposal(
+                        prompt="Which storage option do you prefer?",
+                        dimension="technical_feasibility",
+                        rationale="A storage choice is needed.",
+                    )
+                ],
+                recommended_next_action="Continue the discussion.",
+            ),
+            provenance=_provenance("discovery", str(calls)),
+        )
+
+    async def publish_event(_: dict) -> None:
+        return None
+
+    app = FastAPI()
+    app.include_router(create_project_router(lambda: db, lambda: None, publish_event, execute))
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://localhost") as client:
+        project = await _create_project(client)
+        project_id = project["project"]["project_id"]
+        turns = []
+        for message in ("First", "Second", "Third"):
+            response = await client.post(
+                f"/api/projects/{project_id}/discovery/turns", json={"user_message": message},
+            )
+            assert response.status_code == 200, response.text
+            turns.append(response.json()["turn"])
+        assert [turn["turn_index"] for turn in turns] == [1, 2, 3]
+        answered = await client.post(
+            f"/api/projects/{project_id}/discovery/answers",
+            json={"answers": [{"question_id": turns[-1]["questions"][0]["question_id"], "answer_value": "SQLite"}]},
+        )
+        assert answered.status_code == 200
+        history = (await client.get(f"/api/projects/{project_id}/discovery")).json()["turns"]
+        assert [turn["user_message"] for turn in history] == ["First", "Second", "Third"]
+        assert history[-1]["questions"][0]["answer_value"] == "SQLite"
+
+
 async def test_ai_planning_persists_validated_model_proposal_atomically(project_client) -> None:
     db, client = project_client
     calls: list[dict] = []

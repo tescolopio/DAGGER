@@ -201,6 +201,7 @@ def sanitize_imported_content(
     )
     return {
         "sanitized_text": wrapped,
+        "sanitized_body": body,
         "warnings": warnings,
         "injection_detected": len(warnings) > 0,
     }

@@ -731,8 +731,26 @@ class ProjectLifecycleStore(SemanticReviewStoreMixin):
     async def save_discovery_turn(self, turn: DiscoveryTurn) -> DiscoveryTurn:
         conn = await self._conn()
         async with self.db._lock:
-            await conn.execute("BEGIN")
+            await conn.execute("BEGIN IMMEDIATE")
             try:
+                async with conn.execute(
+                    "SELECT 1 FROM discovery_turns WHERE project_id = ? AND turn_index = ? AND turn_id != ?",
+                    (turn.project_id, turn.turn_index, turn.turn_id),
+                ) as cursor:
+                    collision = await cursor.fetchone()
+                if collision:
+                    async with conn.execute(
+                        "SELECT MAX(turn_index) FROM ("
+                        "SELECT turn_index FROM discovery_turns WHERE project_id = ? UNION ALL "
+                        "SELECT turn_index FROM discovery_questions WHERE project_id = ?)",
+                        (turn.project_id, turn.project_id),
+                    ) as cursor:
+                        row = await cursor.fetchone()
+                    index = (row[0] or 0) + 1
+                    turn = turn.model_copy(update={
+                        "turn_index": index,
+                        "questions": [q.model_copy(update={"turn_index": index}) for q in turn.questions],
+                    })
                 await conn.execute(
                     "INSERT OR REPLACE INTO discovery_turns (turn_id, project_id, session_id, turn_index, created_at, data) VALUES (?, ?, ?, ?, ?, ?)",
                     (

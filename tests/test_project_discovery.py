@@ -428,6 +428,30 @@ async def test_discovery_turns_reflect_invalidated_question_states(tmp_path: Pat
         assert turns[1].questions[0].invalidated_by == first.question_id
 
 
+@pytest.mark.asyncio
+async def test_discovery_turn_index_collision_preserves_both_turns(tmp_path: Path) -> None:
+    async with DatabaseManager(tmp_path / "discovery-collision.db", seed_path=False) as db:
+        project, _, _ = await db.projects.create_project("Discovery", create_setup=False)
+        question1 = DiscoveryQuestion(
+            project_id=project.project_id, session_id="session", turn_index=1, prompt="First question",
+        )
+        question2 = DiscoveryQuestion(
+            project_id=project.project_id, session_id="session", turn_index=1, prompt="Second question",
+        )
+        first = await db.projects.save_discovery_turn(DiscoveryTurn(
+            project_id=project.project_id, session_id="session", turn_index=1, questions=[question1],
+        ))
+        second = await db.projects.save_discovery_turn(DiscoveryTurn(
+            project_id=project.project_id, session_id="session", turn_index=1, questions=[question2],
+        ))
+        assert first.turn_index == 1
+        assert second.turn_index == 2
+        assert second.questions[0].turn_index == 2
+        turns = await db.projects.list_discovery_turns(project.project_id)
+        assert [turn.turn_index for turn in turns] == [1, 2]
+        assert [turn.questions[0].question_id for turn in turns] == [question1.question_id, question2.question_id]
+
+
 def test_persistence_across_restart_and_secret_redaction_in_audit(
     tmp_path: Path, login_as_test_owner
 ) -> None:

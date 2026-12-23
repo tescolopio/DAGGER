@@ -262,6 +262,7 @@ class DiscoveryTurn(StrictModel):
     project_id: str = Field(min_length=1)
     session_id: str = Field(min_length=1)
     turn_index: int = Field(default=1, ge=1)
+    user_message: str = ""
     assistant_summary: str = ""
     questions: list[DiscoveryQuestion] = Field(default_factory=list)
     extracted_knowledge_ids: list[str] = Field(default_factory=list)

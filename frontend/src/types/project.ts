@@ -119,6 +119,7 @@ export interface DiscoveryTurn {
   turn_id: string;
   project_id: string;
   turn_index: number;
+  user_message?: string;
   assistant_summary?: string;
   questions: DiscoveryQuestion[];
   provider_id?: string | null;
