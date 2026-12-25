@@ -19,7 +19,6 @@ from dagger.providers.base import ProviderError, ProviderRateLimitError, Provide
 from dagger.providers.cli_runners import (
     AgyCliRunner,
     CodexCliRunner,
-    GeminiCliRunner,
     _METERED_ENV_KEYS,
     _raise_if_rate_limited,
 )
@@ -88,7 +87,7 @@ def test_read_only_auditor_least_privilege_and_cli_flags() -> None:
         allowed_tools=["read", "search"],
     )
     agy_args = AgyCliRunner().arguments(ro_container, "audit", None)
-    assert "--mode" in agy_args and "plan" in agy_args
+    assert "--settings" in agy_args
     assert "--dangerously-skip-permissions" not in agy_args
 
     codex_args = CodexCliRunner().arguments(ro_container, "audit", Path("/tmp/out.txt"))

@@ -12,6 +12,9 @@ card_log_hook: ContextVar[Callable[[str, str], Awaitable[None] | None] | None] =
     "card_log_hook", default=None
 )
 
+# Lets one call outlast the runner's default without loosening it for every worker.
+cli_timeout_override: ContextVar[float | None] = ContextVar("cli_timeout_override", default=None)
+
 if TYPE_CHECKING:
     from dagger.schema import AgentContainer, TaskEnvelope, UsageEvent
 
@@ -36,6 +39,10 @@ def estimate_cost_usd(cost_tier: str, input_tokens: int, output_tokens: int) -> 
 
 class ProviderError(RuntimeError):
     """A provider could not complete a task."""
+
+
+class ProviderInvocationError(ProviderError):
+    """The local subprocess could not be launched or transported."""
 
 
 class ProviderRateLimitError(ProviderError):
@@ -118,12 +125,11 @@ class ProviderRegistry:
         self._usage_callback = usage_callback
         if defaults:
             from .api_runner import OpenAICompatibleApiRunner
-            from .cli_runners import AgyCliRunner, ClaudeCliRunner, CodexCliRunner, CopilotCliRunner, GeminiCliRunner
+            from .cli_runners import AgyCliRunner, ClaudeCliRunner, CodexCliRunner, CopilotCliRunner
 
             for name, runner in (
                 ("claude", ClaudeCliRunner()),
                 ("codex", CodexCliRunner()),
-                ("gemini", GeminiCliRunner()),
                 ("copilot", CopilotCliRunner()),
                 ("agy", AgyCliRunner()),
                 ("api", OpenAICompatibleApiRunner()),

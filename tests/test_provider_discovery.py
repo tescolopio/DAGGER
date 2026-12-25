@@ -18,17 +18,13 @@ import respx
 from dagger.providers.cli_runners import AgyCliRunner, CopilotCliRunner
 from dagger.agents.generator import AgentGenerator
 from dagger.providers.base import ProviderError
-from dagger.providers.cli_runners import GeminiCliRunner
 from dagger.providers.discovery import (
     CLI_PROBE_STRIPPED_ENV,
     SERVICE_PROVIDER_METADATA,
     _run_cli_probe,
     discover_provider_models,
-    has_gemini_subscription_auth,
     parse_agy_models_output,
     parse_copilot_help_config_models,
-    parse_gemini_models_json,
-    parse_gemini_models_text,
 )
 from dagger.providers.executables import resolve_cli_executable
 from dagger.schema import AgentContainer, DefinitionOfDone, TaskEnvelope
@@ -41,9 +37,9 @@ from dagger.vault import (
 )
 
 
-def test_service_provider_metadata_lists_all_nine_providers():
+def test_service_provider_metadata_lists_all_providers():
     ids = [item["provider_id"] for item in SERVICE_PROVIDER_METADATA]
-    assert ids == ["claude", "codex", "gemini", "copilot", "agy", "groq", "api", "tavily", "local"]
+    assert ids == ["claude", "codex", "copilot", "agy", "groq", "api", "tavily", "local"]
 
 
 def test_automated_provider_isolation_blocks_external_process_and_network(
@@ -59,65 +55,6 @@ def test_automated_provider_isolation_blocks_external_process_and_network(
         sock.connect(("192.0.2.1", 443))
     assert len(isolate_provider_access) == 2
     isolate_provider_access.clear()
-
-
-@pytest.mark.asyncio
-async def test_gemini_desktop_name_is_not_probed_and_verified_cli_is_discovered(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
-    desktop = tmp_path / "desktop" / "gemini"
-    desktop.parent.mkdir()
-    desktop.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-    desktop.chmod(0o755)
-    monkeypatch.setenv("PATH", str(desktop.parent))
-    monkeypatch.setenv("NVM_DIR", str(tmp_path / "empty-nvm"))
-    monkeypatch.delenv("NVM_BIN", raising=False)
-    monkeypatch.delenv("DAGGER_GEMINI_EXECUTABLE", raising=False)
-    calls = []
-
-    async def probe(*args, **kwargs):
-        calls.append(args)
-        return True, 0, "1.2.3", ""
-
-    monkeypatch.setattr("dagger.providers.discovery._run_cli_probe", probe)
-    result = await discover_provider_models("gemini")
-    assert result.status == "missing_binary"
-    assert calls == []
-    generator = AgentGenerator(None)
-    monkeypatch.setattr(generator, "_command", probe)
-    container = AgentContainer(name="Gemini", role="reviewer", provider="gemini")
-    assert not (await generator._probe_cli(container)).healthy
-    with pytest.raises(ProviderError, match="Compatible Gemini CLI"):
-        await GeminiCliRunner().run(
-            container,
-            TaskEnvelope(
-                task_id="t", run_id="r", kanban_id="k", container_id="c",
-                prompt="test", dod=DefinitionOfDone(acceptance_criteria=[]),
-            ),
-        )
-    assert calls == []
-
-    package = tmp_path / "nvm" / "versions" / "node" / "v22.1.0" / "lib" / "node_modules" / "@google" / "gemini-cli"
-    package.mkdir(parents=True)
-    (package / "package.json").write_text(
-        json.dumps({"name": "@google/gemini-cli", "bin": {"gemini": "dist/index.js"}}), encoding="utf-8"
-    )
-    cli = package / "dist" / "index.js"
-    cli.parent.mkdir()
-    cli.write_text("#!/usr/bin/env node\n", encoding="utf-8")
-    cli.chmod(0o755)
-    bin_dir = tmp_path / "nvm" / "versions" / "node" / "v22.1.0" / "bin"
-    bin_dir.mkdir()
-    (bin_dir / "gemini").symlink_to(cli)
-    monkeypatch.setenv("NVM_DIR", str(tmp_path / "nvm"))
-    assert resolve_cli_executable("gemini") == str(bin_dir / "gemini")
-    monkeypatch.setenv("NVM_DIR", str(tmp_path / "empty-nvm"))
-    monkeypatch.setenv("PATH", f"{desktop.parent}{os.pathsep}{bin_dir}")
-    assert resolve_cli_executable("gemini") == str(bin_dir / "gemini")
-    monkeypatch.setenv("DAGGER_GEMINI_EXECUTABLE", str(desktop))
-    assert resolve_cli_executable("gemini") is None
-    monkeypatch.setenv("DAGGER_GEMINI_EXECUTABLE", str(bin_dir / "gemini"))
-    assert resolve_cli_executable("gemini") == str(bin_dir / "gemini")
 
 
 @pytest.mark.asyncio
@@ -323,114 +260,6 @@ async def test_discover_agy_live_fallback_auth_error_and_missing(monkeypatch: py
     assert unauth.status == "unauthenticated"
     assert unauth.discovery_status == "error"
     assert unauth.models and all(not m.available for m in unauth.models)
-
-
-@pytest.mark.asyncio
-async def test_discover_gemini_no_api_key_leak_and_live_json_plus_text_fallback(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
-    fake_home = tmp_path / "home"
-    fake_home.mkdir()
-    monkeypatch.setattr(Path, "home", lambda: fake_home)
-    monkeypatch.delenv("GOOGLE_GENAI_USE_GCA", raising=False)
-    monkeypatch.delenv("GOOGLE_GENAI_USE_VERTEXAI", raising=False)
-
-    # CRITICAL Invariant #1 check: GEMINI_API_KEY in env MUST NOT mark Gemini CLI as authenticated!
-    monkeypatch.setenv("GEMINI_API_KEY", "AIza-metered-secret")
-    assert has_gemini_subscription_auth() is False
-
-    # settings.json pointing at gemini-api-key MUST also return False
-    (fake_home / ".gemini").mkdir()
-    (fake_home / ".gemini" / "settings.json").write_text(
-        json.dumps({"selectedType": "gemini-api-key"}), encoding="utf-8"
-    )
-    assert has_gemini_subscription_auth() is False
-
-    # OAuth personal without oauth_creds.json -> still False
-    (fake_home / ".gemini" / "settings.json").write_text(
-        json.dumps({"security": {"auth": {"selectedType": "oauth-personal"}}}), encoding="utf-8"
-    )
-    assert has_gemini_subscription_auth() is False
-
-    monkeypatch.setattr("dagger.providers.discovery.shutil.which", lambda cmd: f"/bin/{cmd}" if cmd == "gemini" else None)
-    monkeypatch.setattr("dagger.providers.discovery.resolve_cli_executable", lambda provider: "/bin/gemini")
-
-    json_payload = json.dumps([
-        {
-            "id": "gemini-2.5-pro",
-            "displayName": "gemini-2.5-pro",
-            "contextLimits": {"inputTokens": 1048576, "outputTokens": 65536},
-        },
-        {
-            "id": "gemini-3.5-flash",
-            "displayName": "gemini-3.5-flash",
-            "contextLimits": {"inputTokens": 1048576, "outputTokens": 65536},
-        },
-    ])
-
-    async def probe_json(*args, timeout=5.0):
-        if args[1:] == ("--version",):
-            return True, 0, "0.70.0", ""
-        if args[1:] == ("models", "-o", "json"):
-            return True, 0, json_payload, ""
-        return False, 1, "", ""
-
-    monkeypatch.setattr("dagger.providers.discovery._run_cli_probe", probe_json)
-
-    unauthed = await discover_provider_models("gemini")
-    assert unauthed.status == "unauthenticated"
-    assert [m.model_id for m in unauthed.models] == ["gemini-2.5-pro", "gemini-3.5-flash"]
-    assert all(not m.available for m in unauthed.models)
-
-    # Now create oauth_creds.json -> authenticated and models marked available=True!
-    (fake_home / ".gemini" / "oauth_creds.json").write_text("{}", encoding="utf-8")
-    assert has_gemini_subscription_auth() is True
-
-    monkeypatch.setenv("GOOGLE_GENAI_USE_VERTEXAI", "true")
-    assert has_gemini_subscription_auth() is False
-    monkeypatch.delenv("GOOGLE_GENAI_USE_VERTEXAI")
-    (fake_home / ".gemini" / "settings.json").write_text(
-        json.dumps({"selectedType": "vertex-ai"}), encoding="utf-8"
-    )
-    monkeypatch.setenv("GOOGLE_GENAI_USE_GCA", "true")
-    assert has_gemini_subscription_auth() is False
-    monkeypatch.delenv("GOOGLE_GENAI_USE_GCA")
-    (fake_home / ".gemini" / "settings.json").write_text(
-        json.dumps({"selectedType": "oauth-personal"}), encoding="utf-8"
-    )
-
-    authed = await discover_provider_models("gemini")
-    assert authed.status == "authenticated"
-    assert authed.discovery_status == "ok"
-    assert authed.models[0].context_window == 1_048_576
-    assert all(m.available and m.discovery_source == "live" for m in authed.models)
-
-    # Fallback to --list-models text format when models -o json fails
-    text_output = (
-        "Available Gemini Models:\n\n"
-        "gemini-2.5-pro (gemini-2.5-pro)\n"
-        "  Context limit: 1,048,576 input tokens / 65,536 output tokens\n\n"
-        "gemini-3.1-flash-lite (gemini-3.1-flash-lite)\n"
-        "  Context limit: 1,048,576 input tokens / 65,536 output tokens\n"
-    )
-
-    async def probe_text(*args, timeout=5.0):
-        if args[1:] == ("--version",):
-            return True, 0, "0.70.0", ""
-        if args[1:] == ("models", "-o", "json"):
-            return False, 1, "", "unsupported"
-        if args[1:] == ("--list-models",):
-            return True, 0, text_output, ""
-        return False, 1, "", ""
-
-    monkeypatch.setattr("dagger.providers.discovery._run_cli_probe", probe_text)
-    from_text = await discover_provider_models("gemini")
-    assert from_text.status == "authenticated"
-    assert from_text.discovery_status == "ok"
-    assert [(m.model_id, m.context_window) for m in from_text.models] == [
-        ("gemini-2.5-pro", 1_048_576),
-        ("gemini-3.1-flash-lite", 1_048_576),
-    ]
 
 
 @pytest.mark.asyncio
@@ -673,11 +502,7 @@ def test_parsers_handle_noisy_output_gracefully():
         ("claude-sonnet-5-5-medium", "Claude Sonnet 5.5 (Medium)"),
     ]
 
-    gemini_json = parse_gemini_models_json('warning line\n[{"id":"gemini-2.5-pro","displayName":"Pro"}]')
-    assert [m.model_id for m in gemini_json] == ["gemini-2.5-pro"]
 
-    gemini_text = parse_gemini_models_text("gemini-3.5-flash (Flash)\n  Context limit: 1,000,000 input tokens\n")
-    assert [(m.model_id, m.context_window) for m in gemini_text] == [("gemini-3.5-flash", 1_000_000)]
 
     copilot_models = parse_copilot_help_config_models('  `model`: desc\n    - "gpt-4.1"\n    - "gpt-5.2"\n')
     assert [m.model_id for m in copilot_models] == ["gpt-4.1", "gpt-5.2"]

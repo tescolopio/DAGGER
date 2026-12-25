@@ -11,7 +11,6 @@ from __future__ import annotations
 import json
 import os
 from collections.abc import Iterable
-from pathlib import Path
 
 from .skills import MUTATING_CODESCALPEL_MCP_TOOLS, READ_ONLY_CODESCALPEL_MCP_TOOLS
 
@@ -100,20 +99,6 @@ def claude_mcp_config() -> str:
 
 def copilot_mcp_config(suffixes: list[str]) -> str:
     return json.dumps({"mcpServers": {CODESCALPEL_SERVER_NAME: _server(type="local", tools=list(suffixes))}})
-
-
-GEMINI_EXTENSION = "dagger-codescalpel"
-GEMINI_READ_ONLY_EXTENSION = "dagger-codescalpel-readonly"
-
-
-def gemini_extension_name(read_only: bool) -> str:
-    return GEMINI_READ_ONLY_EXTENSION if read_only else GEMINI_EXTENSION
-
-
-def gemini_extension_installed(name: str) -> bool:
-    """True when the extension is linked/installed in the user's Gemini home."""
-    home = Path(os.getenv("GEMINI_CLI_HOME") or Path.home())
-    return (home / ".gemini" / "extensions" / name).exists()
 
 
 def codex_config_overrides(suffixes: list[str]) -> list[str]:

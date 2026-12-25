@@ -27,10 +27,17 @@ from dagger.project_schema import (
     WorkItemType,
 )
 from dagger.project_review import _digest
-from dagger.providers.base import estimate_tokens
+from dagger.providers.base import cli_timeout_override, estimate_tokens
+from dagger.providers.cli_runners import exceeds_agy_limit
 from dagger.schema import StrictModel
 
 ProjectAIOperation = Literal["discovery", "planning", "semantic_review"]
+
+# Discovery and planning send the whole project context and routinely need minutes.
+# Semantic review keeps the runner default, which fits inside its run lease.
+_LONG_CLI_TIMEOUT_SECONDS = 600.0
+_DEFAULT_CLI_TIMEOUT_SECONDS = 120.0
+_TIMEOUT_GRACE_SECONDS = 30
 
 
 class DiscoveryQuestionProposal(StrictModel):
@@ -179,11 +186,14 @@ class ProjectAIProviderError(RuntimeError):
         generation_method: Literal[
             "native_json_schema", "native_json_object", "prompt_json", "unknown"
         ],
-        category: Literal["provider_http_5xx", "provider_failure", "timeout"],
+        category: Literal["provider_http_5xx", "provider_failure", "timeout", "local_invocation", "subscription_auth_unavailable"],
+        *,
+        local_invocation_detail: str | None = None,
     ) -> None:
         super().__init__(category)
         self.generation_method = generation_method
         self.category = category
+        self.local_invocation_detail = local_invocation_detail
 
 
 class ProjectAIExecutionError(RuntimeError):
@@ -387,13 +397,17 @@ async def execute_project_ai(
     max_attempts = min(2, max(1, int(constraints.get("max_attempts", 2))))
     attempts: list[ProjectAIAttempt] = []
     failed_providers: list[str] = list(
-        constraints.get("excluded_providers") or excluded
+        dict.fromkeys([*excluded, *(constraints.get("excluded_providers") or [])])
     )
     previous_decision = None
     last_decision = None
     previous_failure_reason = "provider_outage"
     previous_failure_detail = ""
     last_error = "No eligible authorized subscription provider is available"
+    cli_timeout = (
+        _DEFAULT_CLI_TIMEOUT_SECONDS if operation == "semantic_review" else _LONG_CLI_TIMEOUT_SECONDS
+    )
+    call_timeout = cli_timeout + _TIMEOUT_GRACE_SECONDS
     estimated_output_tokens = 0
     repair_feedback: list[ProjectAIValidationError] = []
     repair_requirements: list[dict[str, str]] = []
@@ -435,6 +449,9 @@ async def execute_project_ai(
         attempt_input_tokens = estimate_tokens(attempt_prompt)
         if attempt_input_tokens > 120_000:
             raise ProjectAIExecutionError("Project correction context exceeds the bounded model input limit")
+        # Antigravity truncates long prompts. Leave headroom for its role instructions
+        # and avoid spending a retry on a request it cannot take whole.
+        transport_exclusions = ["agy"] if exceeds_agy_limit(attempt_prompt + " " * 4096) else []
         request = AssignmentRequest(
             project_id=project_id,
             run_id=execution_id,
@@ -458,7 +475,7 @@ async def execute_project_ai(
             required_context_tokens=attempt_input_tokens + 4096,
             requires_tools=bool(tools),
             data_classification=str(constraints.get("data_classification") or "internal"),
-            excluded_providers=failed_providers,
+            excluded_providers=list(dict.fromkeys([*failed_providers, *transport_exclusions])),
             independent_of_provider=constraints.get("independent_of_provider") if operation == "semantic_review" else None,
             independent_of_model=constraints.get("independent_of_model") if operation == "semantic_review" else None,
             priority="high",
@@ -580,6 +597,7 @@ async def execute_project_ai(
         provider_result: ProjectAIProviderResult | None = None
         response: BaseModel | None = None
         attempt_started = time.monotonic()
+        timeout_token = cli_timeout_override.set(cli_timeout)
         try:
             reservation = await dynamic_control_plane.resources.reserve_resources(
                 provider_id=decision.selected_provider,
@@ -593,7 +611,7 @@ async def execute_project_ai(
                 shared_group=pool.account_id if pool else None,
                 is_paid_api=False,
                 idempotency_key=f"{execution_id}:{attempt_number}",
-                ttl_seconds=180,
+                ttl_seconds=int(call_timeout) + _TIMEOUT_GRACE_SECONDS,
             )
             raw_result = await asyncio.wait_for(
                 invoke_provider(
@@ -606,7 +624,7 @@ async def execute_project_ai(
                     response_schema=attempt_schema,
                     structured_output_mode=attempt_output_mode,
                 ),
-                timeout=150,
+                timeout=call_timeout,
             )
             provider_result = (
                 raw_result if isinstance(raw_result, ProjectAIProviderResult)
@@ -658,7 +676,10 @@ async def execute_project_ai(
                         raise ProjectAIExecutionError(
                             "Resource reconciliation failed after provider invocation"
                         ) from accounting_error
+            local_invocation = isinstance(exc, ProjectAIProviderError) and exc.category == "local_invocation"
             failure_reason = (
+                redact_secrets(exc.local_invocation_detail or "Local provider invocation failed")
+                if local_invocation else
                 "Structured response validation failed"
                 if isinstance(exc, _InvalidStructuredOutput)
                 else "Provider invocation failed"
@@ -667,7 +688,7 @@ async def execute_project_ai(
             previous_failure_reason = (
                 "repeated_failure"
                 if isinstance(exc, _InvalidStructuredOutput)
-                else "provider_outage"
+                else "resource_constraint" if local_invocation else "provider_outage"
             )
             previous_failure_detail = failure_reason
             latency_ms = int((time.monotonic() - attempt_started) * 1000)
@@ -692,11 +713,12 @@ async def execute_project_ai(
                     validation_errors=exc.diagnostics if isinstance(exc, _InvalidStructuredOutput) else [],
                 )
             )
-            dynamic_control_plane.resources.record_health(
-                decision.selected_provider,
-                latency_ms=latency_ms,
-                success=False,
-            )
+            if not local_invocation:
+                dynamic_control_plane.resources.record_health(
+                    decision.selected_provider,
+                    latency_ms=latency_ms,
+                    success=False,
+                )
             if isinstance(exc, _InvalidStructuredOutput) and not repair_feedback:
                 repair_feedback = exc.diagnostics
                 repair_requirements = (
@@ -725,6 +747,8 @@ async def execute_project_ai(
                 failed_providers.append(decision.selected_provider)
             previous_decision = decision
             continue
+        finally:
+            cli_timeout_override.reset(timeout_token)
 
         estimated_output_tokens = estimate_tokens(response_text)
         try:

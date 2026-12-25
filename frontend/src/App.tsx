@@ -86,8 +86,10 @@ function App() {
   const [invitationCode, setInvitationCode] = useState(
     new URLSearchParams(location.search).get('invite') ?? '',
   );
+  const refreshSequence = useRef(0);
 
   const refresh = useCallback(async () => {
+    const sequence = ++refreshSequence.current;
     const results = await Promise.allSettled([
       api.tasks(),
       api.agents(),
@@ -101,6 +103,7 @@ function App() {
       api.projects.listProjects(),
       api.projects.listDecisions(undefined, 'pending'),
     ]);
+    if (sequence !== refreshSequence.current) return;
     if (results[0].status === 'fulfilled') setTasks(results[0].value);
     if (results[1].status === 'fulfilled') setAgents(results[1].value);
     if (results[2].status === 'fulfilled') setCapabilities(results[2].value);
@@ -130,11 +133,16 @@ function App() {
       setPendingDecisions(results[10].value ?? []);
     }
     const coreFailed = results.slice(0, 4).some(result => result.status === 'rejected');
-    const secondaryFailed = results.slice(4, 7).some(result => result.status === 'rejected');
+    const secondaryFailed = results.slice(4).some(result => result.status === 'rejected');
     if (coreFailed) {
       setError('Unable to reach the DAGGER API or load provider status. Check that the backend is running.');
     } else if (secondaryFailed) {
       setError('Some registry data (usage, rolodex, or skills) could not be loaded.');
+    } else {
+      setError(previous => [
+        'Unable to reach the DAGGER API or load provider status. Check that the backend is running.',
+        'Some registry data (usage, rolodex, or skills) could not be loaded.',
+      ].includes(previous) ? '' : previous);
     }
   }, []);
 
@@ -391,7 +399,9 @@ function App() {
   return <div className="app-shell">
     <aside className="sidebar"><div className="brand"><div className="brand-mark"><Command size={19} /></div><div><strong>DAGGER</strong><span>AGENT CONTROL PLANE</span></div></div><div className="workspace"><div className="workspace-icon">D</div><div><strong>Workspace</strong><span>Local environment</span></div><ChevronDown size={15} /></div><div className="nav-caption">WORKSPACE</div><nav aria-label="Main navigation">{navigation.map(item => <button key={item.id} className={`nav-item ${view === item.id ? 'selected' : ''}`} onClick={() => setView(item.id)}><item.icon size={17} />{item.label}{item.id === 'intake' && needsClarificationCount > 0 && <span className="nav-count nav-count-warn">{needsClarificationCount}</span>}{item.id === 'overview' && pendingDecisions.length > 0 && <span className="nav-count nav-count-warn">{pendingDecisions.length}</span>}{item.id === 'tasks' && <span className="nav-count">{tasks.length}</span>}</button>)}</nav><div className="sidebar-bottom"><div className="sidebar-status"><span className={`status-dot ${connected ? 'green' : 'muted'}`} /><div><strong>{connected ? 'Live updates connected' : runId ? 'Live updates offline' : 'Backend connected (idle)'}</strong><span>{runId ? 'Graph event stream' : 'Select a run to connect'}</span></div></div><div className="sidebar-version">DAGGER <span>LOCAL FIRST · v0.1</span></div></div></aside>
     <main className="main"><header className="topbar"><div className="breadcrumb"><WorkspaceSwitcher onNewProject={() => setProjectSetupOpen(true)} /> <span>/</span> <strong>{navigation.find(item => item.id === view)?.label}</strong>{projects.length > 0 && <select aria-label="Active project" value={activeProject?.project_id ?? ''} onChange={e => setActiveProjectId(e.target.value)} style={{ marginLeft: 12, fontSize: 12, padding: '3px 8px' }}>{projects.map(p => <option key={p.project_id} value={p.project_id}>{p.name}</option>)}</select>}</div><div className="top-actions"><span className="live"><span className={`status-dot ${connected ? 'green' : 'muted'}`} /> {connected ? 'LIVE' : runId ? 'OFFLINE' : 'IDLE'}</span><button className="icon-button" title="Refresh" aria-label="Refresh" onClick={() => void refresh()}><RefreshCw size={16} /></button><div className="avatar">D</div></div></header>
-      <div className="content">{error && <div className="error-banner" role="alert">{error}<button aria-label="Dismiss error" onClick={() => setError('')}><X size={15} /></button></div>}
+      <div className="content">{identity.local_trust_mode && <div className="error-banner" role="status">
+        Trusted local mode: local clients, including agents, can act as the Project Owner without signing in.
+      </div>}{error && <div className="error-banner" role="alert">{error}<button aria-label="Dismiss error" onClick={() => setError('')}><X size={15} /></button></div>}
         {fallbackAlerts.length > 0 && (
           <div
             className="error-banner"

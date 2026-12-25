@@ -1,4 +1,5 @@
 import asyncio
+import json
 import shutil
 import time
 from pathlib import Path
@@ -98,6 +99,92 @@ def test_health_catalog_and_task_validation(client):
     assert client.patch("/api/tasks/missing", json={"status": "Running"}).status_code == 404
 
 
+def test_trusted_local_owner_requires_opt_in_and_preserves_project_membership(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    class Generator:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def refresh_catalog(self):
+            return []
+
+        def start(self):
+            pass
+
+        async def aclose(self):
+            pass
+
+    monkeypatch.setenv("DAGGER_DEPLOYMENT_PROFILE", "PERSONAL_LOCAL")
+    monkeypatch.setenv("DAGGER_DATA_DIR", str(tmp_path))
+    app = server.create_app(
+        tmp_path / "dagger.sqlite3", checkpoint_path=tmp_path / "checkpoints.db",
+        container_dir=tmp_path / "containers", generator_factory=Generator,
+    )
+    with TestClient(app, client=("127.0.0.1", 50000)) as http:
+        result = CliRunner().invoke(
+            cli.app, ["--project", str(tmp_path), "identity", "local-trust", "enable"],
+        )
+        assert result.exit_code != 0
+        assert not (tmp_path / "local-trust.json").exists()
+        owner = asyncio.run(app.state.identity_store.enroll_first_owner(
+            "owner", "Test Owner", "a sufficiently long passphrase",
+        ))
+        headers = {"X-Dagger-Token": app.state.api_auth_token}
+        assert http.get("/api/auth/identity", headers=headers).json()["authenticated"] is False
+        assert http.get("/api/projects", headers=headers).status_code == 403
+
+        result = CliRunner().invoke(
+            cli.app, ["--project", str(tmp_path), "identity", "local-trust", "enable"],
+        )
+        assert result.exit_code == 0, result.output
+        assert json.loads((tmp_path / "local-trust.json").read_text()) == {"owner_id": owner.principal_id}
+        assert http.get("/api/projects").status_code == 401
+        identity = http.get("/api/auth/identity", headers=headers).json()
+        assert identity["authenticated"] is True
+        assert identity["local_trust_mode"] is True
+        assert identity["identity"]["id"] == owner.principal_id
+        created = http.post("/api/projects", headers=headers, json={
+            "name": "Trusted test", "setup_mode": "manual_planning", "ai_mode": "MANUAL",
+        })
+        assert created.status_code == 201
+        project_id = created.json()["project"]["project_id"]
+        assert http.get(f"/api/projects/{project_id}", headers=headers).status_code == 200
+        assert http.get("/api/projects/other-project", headers=headers).status_code == 403
+        issued = http.post(f"/api/projects/{project_id}/agents", headers=headers, json={
+            "display_name": "Reviewer", "role": "assurance_reviewer",
+        })
+        assert issued.status_code == 201
+        agent_headers = {"Authorization": f"Bearer {issued.json()['credential']}"}
+        assert http.get(f"/api/projects/{project_id}", headers=agent_headers).status_code == 200
+        assert http.post(
+            f"/api/projects/{project_id}/plans/not-a-plan/approve", headers=agent_headers,
+        ).status_code == 403
+        assert http.post("/api/projects", headers={**headers, "Origin": "https://example.test"}, json={
+            "name": "Blocked", "setup_mode": "manual_planning", "ai_mode": "MANUAL",
+        }).status_code == 403
+    with TestClient(app, client=("203.0.113.1", 50000)) as http:
+        headers = {"X-Dagger-Token": app.state.api_auth_token}
+        assert http.get("/api/projects", headers=headers).status_code == 403
+        assert http.get("/api/auth/identity", headers=headers).json()["authenticated"] is False
+
+    monkeypatch.setenv("DAGGER_DEPLOYMENT_PROFILE", "HIGH_ASSURANCE")
+    high_assurance = server.create_app(
+        tmp_path / "dagger.sqlite3", checkpoint_path=tmp_path / "checkpoints.db",
+        container_dir=tmp_path / "containers", generator_factory=Generator,
+    )
+    with TestClient(high_assurance, client=("127.0.0.1", 50000)) as http:
+        headers = {"X-Dagger-Token": high_assurance.state.api_auth_token}
+        assert http.get("/api/projects", headers=headers).status_code == 403
+        assert http.get("/api/auth/identity", headers=headers).json()["local_trust_mode"] is False
+    monkeypatch.setenv("DAGGER_DEPLOYMENT_PROFILE", "PERSONAL_LOCAL")
+    result = CliRunner().invoke(
+        cli.app, ["--project", str(tmp_path), "identity", "local-trust", "disable"],
+    )
+    assert result.exit_code == 0, result.output
+    assert not (tmp_path / "local-trust.json").exists()
+
+
 def test_project_api_requires_scoped_identity_and_agent_cannot_approve(client):
     assert client.get("/api/deployment/profile").json() == {
         "profile": "PERSONAL_LOCAL",
@@ -128,7 +215,7 @@ def test_project_api_requires_scoped_identity_and_agent_cannot_approve(client):
     assert issued.status_code == 201, issued.text
     credential = issued.json()["credential"]
 
-    client.cookies.delete("dagger_identity")
+    client.cookies.delete("dagger_identity_80")
     headers = {"Authorization": f"Bearer {credential}"}
     assert client.get(f"/api/projects/{project_id}", headers=headers).status_code == 200
     assert client.get("/api/projects/not-a-member", headers=headers).status_code == 403
@@ -255,7 +342,7 @@ def test_select_pm_containers_excludes_swarm_and_ranks_planners_deterministicall
         AgentContainer(container_id="groq_fast_router", name="Groq", role="fast_router", provider="api", model="llama-3.3-70b-versatile", cost_tier="metered_api"),
         AgentContainer(container_id="fast_auditor_agy", name="Fast Agy", role="fast_auditor", provider="agy", model="Gemini 4 Hydrogen (Low)"),
         AgentContainer(container_id="copilot_patcher", name="Copilot", role="patcher", provider="copilot", model="gpt-4.1"),
-        AgentContainer(container_id="repo_auditor_gemini", name="Repo Gemini", role="repo_auditor", provider="gemini", model="gemini-2.5-pro"),
+        AgentContainer(container_id="repo_auditor_agy", name="Repo Gemini", role="repo_auditor", provider="gemini", model="gemini-2.5-pro"),
         AgentContainer(container_id="repo_auditor_agy", name="Repo Agy", role="repo_auditor", provider="agy", model="Gemini 4 Neon (High)"),
         AgentContainer(container_id="architect_claude", name="Architect", role="architect", provider="claude", model="claude-sonnet-4-5"),
     ]
@@ -273,7 +360,7 @@ def test_select_pm_containers_excludes_swarm_and_ranks_planners_deterministicall
     assert [c.container_id for c in ranked] == [
         "architect_claude",
         "repo_auditor_agy",
-        "repo_auditor_gemini",
+        "repo_auditor_agy",
         "copilot_patcher",
         "fast_auditor_agy",
         "groq_fast_router",
@@ -490,7 +577,7 @@ def test_pm_execute_all_candidates_fail_surfaces_error_in_card_logs(tmp_path, mo
         )
 
 
-def test_providers_status_all_9_models_and_refresh_endpoint(tmp_path, monkeypatch):
+def test_providers_status_all_provider_models_and_refresh_endpoint(tmp_path, monkeypatch):
     from dagger.providers.discovery import DiscoveryResult
     from dagger.schema import AvailableModel
 
@@ -607,7 +694,6 @@ def test_providers_status_all_9_models_and_refresh_endpoint(tmp_path, monkeypatc
         assert [p["provider_id"] for p in providers] == [
             "claude",
             "codex",
-            "gemini",
             "copilot",
             "agy",
             "groq",
@@ -667,7 +753,7 @@ def test_providers_status_all_9_models_and_refresh_endpoint(tmp_path, monkeypatc
         assert app.state.generator.refreshed_providers == ["local"]
 
 
-def test_copilot_login_command_env_isolation_and_agy_gemini_login_flows(tmp_path, monkeypatch):
+def test_copilot_login_command_env_isolation_and_agy_login_flows(tmp_path, monkeypatch):
     from dagger.providers.discovery import DiscoveryResult
     from dagger.schema import AvailableModel
 
@@ -751,13 +837,16 @@ def test_copilot_login_command_env_isolation_and_agy_gemini_login_flows(tmp_path
         ):
             assert forbidden not in captured_envs[0]
 
-        # 2. agy & gemini missing binary -> HTTP 400
+        # 2. agy missing binary -> HTTP 400
+        monkeypatch.setattr("dagger.server.resolve_cli_executable", lambda provider: None)
         assert http.post("/api/providers/agy/login").status_code == 400
-        assert http.post("/api/providers/gemini/login").status_code == 400
 
         # 3. agy present & authenticated -> status="authenticated", requires_callback=False, available_models
-        monkeypatch.setattr("shutil.which", lambda cmd: f"/usr/bin/{cmd}" if cmd in ("agy", "gemini") else None)
-        monkeypatch.setattr("dagger.server.resolve_cli_executable", lambda provider: "/usr/bin/gemini")
+        monkeypatch.setattr("shutil.which", lambda cmd: f"/usr/bin/{cmd}" if cmd == "agy" else None)
+        monkeypatch.setattr(
+            "dagger.server.resolve_cli_executable",
+            lambda provider: f"/usr/bin/{provider}" if provider == "agy" else None,
+        )
         agy_model = AvailableModel(
             provider_id="agy",
             model_id="gemini-4-neon-high",
@@ -780,56 +869,6 @@ def test_copilot_login_command_env_isolation_and_agy_gemini_login_flows(tmp_path
         assert agy_body["requires_callback"] is False
         assert len(agy_body["available_models"]) == 1
         assert agy_body["provider_status"]["available_model_count"] == 1
-
-        # 4. gemini present & unauthenticated -> status="manual_action_required", requires_callback=False
-        app.state.generator.next_results["gemini"] = DiscoveryResult(
-            provider_id="gemini",
-            status="unauthenticated",
-            detail="gemini CLI found, but no subscription OAuth/GCA/Vertex credentials configured",
-            models=[
-                AvailableModel(
-                    provider_id="gemini",
-                    model_id="gemini-2.5-pro",
-                    display_name="gemini-2.5-pro",
-                    available=False,
-                    is_llm=True,
-                    discovery_source="live",
-                )
-            ],
-            discovery_status="ok",
-        )
-        gem_manual = http.post("/api/providers/gemini/login")
-        assert gem_manual.status_code == 200
-        gem_body = gem_manual.json()
-        assert gem_body["status"] == "manual_action_required"
-        assert gem_body["requires_callback"] is False
-        assert "Check Login Status" in gem_body["message"]
-        assert gem_body["available_models"] == []
-
-        # 5. Empty-input /login/complete verifies live auth and discovers models even without active login session
-        app.state.generator.next_results["gemini"] = DiscoveryResult(
-            provider_id="gemini",
-            status="authenticated",
-            detail="Found at /usr/bin/gemini (1 models)",
-            models=[
-                AvailableModel(
-                    provider_id="gemini",
-                    model_id="gemini-2.5-pro",
-                    display_name="gemini-2.5-pro",
-                    available=True,
-                    is_llm=True,
-                    discovery_source="live",
-                )
-            ],
-            discovery_status="ok",
-        )
-        check_resp = http.post("/api/providers/gemini/login/complete", json={"input": ""})
-        assert check_resp.status_code == 200
-        checked = check_resp.json()
-        assert checked["provider_id"] == "gemini"
-        assert checked["status"] == "authenticated"
-        assert checked["available_model_count"] == 1
-        assert checked["available_models"][0]["model_id"] == "gemini-2.5-pro"
 
 
 def test_credentials_for_local_and_api_clearing_base_url_and_downshift_400(tmp_path, monkeypatch):

@@ -83,17 +83,6 @@ SERVICE_PROVIDER_METADATA: tuple[dict[str, Any], ...] = (
         "requires_api_key": False,
     },
     {
-        "provider_id": "gemini",
-        "display_name": "Gemini CLI",
-        "kind": "subscription_cli",
-        "category": "llm",
-        "binary": "gemini",
-        "supports_login": True,
-        "supports_api_key": False,
-        "supports_base_url": False,
-        "requires_api_key": False,
-    },
-    {
         "provider_id": "copilot",
         "display_name": "GitHub Copilot CLI",
         "kind": "subscription_cli",
@@ -181,12 +170,6 @@ _CODEX_CURATED_MODELS: tuple[tuple[str, str, int], ...] = (
     ("gpt-5.3-codex", "GPT-5.3 Codex", 128_000),
     ("gpt-4.1", "GPT-4.1", 128_000),
     ("gpt-4.1-mini", "GPT-4.1 Mini", 128_000),
-)
-
-_GEMINI_FALLBACK_MODELS: tuple[tuple[str, str, int], ...] = (
-    ("gemini-2.5-pro", "gemini-2.5-pro", 1_048_576),
-    ("gemini-3.5-flash", "gemini-3.5-flash", 1_048_576),
-    ("gemini-3.1-flash-lite", "gemini-3.1-flash-lite", 1_048_576),
 )
 
 _COPILOT_FALLBACK_MODELS: tuple[tuple[str, str, int], ...] = (
@@ -306,42 +289,6 @@ def is_auth_output_healthy(auth_ok: bool, output: str) -> bool:
     )
 
 
-def has_gemini_subscription_auth() -> bool:
-    """Return True only for subscription OAuth/GCA, never Vertex or API-key auth.
-
-    Never treats metered GEMINI_API_KEY / GOOGLE_API_KEY as valid Gemini CLI auth
-    because GeminiCliRunner strips metered API keys from its subprocess environment.
-    """
-    vertex = os.environ.get("GOOGLE_GENAI_USE_VERTEXAI", "").strip().lower()
-    if vertex and vertex not in {"false", "0", "no"}:
-        return False
-    gca = os.environ.get("GOOGLE_GENAI_USE_GCA", "").strip().lower()
-    gca_enabled = bool(gca and gca not in {"false", "0", "no"})
-    gemini_dir = Path.home() / ".gemini"
-    settings_path = gemini_dir / "settings.json"
-    if not settings_path.is_file():
-        return gca_enabled
-    try:
-        settings = json.loads(settings_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return False
-    if not isinstance(settings, dict):
-        return False
-    security = settings.get("security")
-    auth = security.get("auth") if isinstance(security, dict) else None
-    selected = settings.get("selectedType") or (
-        auth.get("selectedType") if isinstance(auth, dict) else None
-    )
-    if not isinstance(selected, str) or not selected.strip():
-        return gca_enabled
-    selected_norm = selected.strip().lower()
-    if selected_norm == "oauth-personal":
-        return (gemini_dir / "oauth_creds.json").is_file()
-    if selected_norm == "gca":
-        return gca_enabled
-    return False
-
-
 def has_copilot_local_auth() -> bool:
     """Return True when ~/.copilot contains non-empty stored login metadata/tokens."""
     copilot_dir = Path.home() / ".copilot"
@@ -454,103 +401,6 @@ def parse_agy_models_output(
                     )
                 )
 
-    return models
-
-
-def parse_gemini_models_json(
-    output: str, *, checked_at: datetime | None = None
-) -> list[AvailableModel]:
-    """Parse `gemini models -o json` stdout into AvailableModel entries."""
-    now = checked_at or _utc_now()
-    text = output.strip()
-    if not text:
-        return []
-    start = text.find("[")
-    if start == -1:
-        return []
-    try:
-        payload = json.loads(text[start:])
-    except ValueError:
-        return []
-    if not isinstance(payload, list):
-        return []
-
-    models: list[AvailableModel] = []
-    seen: set[str] = set()
-    for item in payload:
-        if not isinstance(item, dict):
-            continue
-        raw_id = item.get("id") or item.get("modelId")
-        if not isinstance(raw_id, str) or not raw_id.strip():
-            continue
-        model_id = raw_id.strip()
-        if model_id in seen:
-            continue
-        seen.add(model_id)
-        display_name = item.get("displayName") or item.get("name") or model_id
-        ctx = item.get("contextLimits")
-        context_window = 0
-        if isinstance(ctx, dict) and isinstance(ctx.get("inputTokens"), int) and ctx["inputTokens"] > 0:
-            context_window = ctx["inputTokens"]
-        models.append(
-            AvailableModel(
-                provider_id="gemini",
-                model_id=model_id,
-                display_name=str(display_name).strip() or model_id,
-                available=True,
-                is_llm=True,
-                context_window=context_window,
-                discovery_source="live",
-                last_checked=now,
-            )
-        )
-    return models
-
-
-def parse_gemini_models_text(
-    output: str, *, checked_at: datetime | None = None
-) -> list[AvailableModel]:
-    """Parse `gemini --list-models` text output into AvailableModel entries."""
-    now = checked_at or _utc_now()
-    models: list[AvailableModel] = []
-    seen: set[str] = set()
-    current_idx: int | None = None
-
-    for raw_line in output.splitlines():
-        if not raw_line.strip():
-            current_idx = None
-            continue
-        if not raw_line.startswith((" ", "\t")):
-            match = re.match(r"^([a-zA-Z0-9][a-zA-Z0-9._-]*)\s+\(([^)]+)\)\s*$", raw_line.strip())
-            if match:
-                model_id = match.group(1).strip()
-                display_name = match.group(2).strip() or model_id
-                if model_id not in seen:
-                    seen.add(model_id)
-                    models.append(
-                        AvailableModel(
-                            provider_id="gemini",
-                            model_id=model_id,
-                            display_name=display_name,
-                            available=True,
-                            is_llm=True,
-                            context_window=0,
-                            discovery_source="live",
-                            last_checked=now,
-                        )
-                    )
-                    current_idx = len(models) - 1
-                else:
-                    current_idx = None
-            else:
-                current_idx = None
-        elif current_idx is not None:
-            ctx_match = re.search(r"Context limit:\s*([\d,]+)\s+input tokens", raw_line, re.IGNORECASE)
-            if ctx_match:
-                tokens = int(ctx_match.group(1).replace(",", ""))
-                models[current_idx] = models[current_idx].model_copy(
-                    update={"context_window": tokens}
-                )
     return models
 
 
@@ -719,61 +569,6 @@ async def _discover_agy(timeout: float, now: datetime) -> DiscoveryResult:
         models=[],
         discovery_status="error",
         discovery_error=(v_err or m_err or "agy probe failed")[:200],
-        checked_at=now,
-    )
-
-
-async def _discover_gemini(timeout: float, now: datetime) -> DiscoveryResult:
-    executable = resolve_cli_executable("gemini")
-    if not executable:
-        return DiscoveryResult(
-            provider_id="gemini",
-            status="missing_binary",
-            detail=_missing_cli_detail("gemini"),
-            models=[],
-            discovery_status="unverified",
-            checked_at=now,
-        )
-    version_ok, _, v_out, v_err = await _run_cli_probe(executable, "--version", timeout=min(timeout, 5.0))
-    version = _extract_version(v_out, v_err) if version_ok else None
-    is_authed = version_ok and has_gemini_subscription_auth()
-
-    json_ok, _, j_out, j_err = await _run_cli_probe(
-        executable, "models", "-o", "json", timeout=timeout
-    )
-    parsed = parse_gemini_models_json(j_out, checked_at=now) if json_ok else []
-    discovery_error: str | None = None
-    discovery_status: DiscoveryStatusValue = "ok"
-
-    if not parsed:
-        list_ok, _, l_out, l_err = await _run_cli_probe(executable, "--list-models", timeout=timeout)
-        parsed = parse_gemini_models_text(l_out, checked_at=now) if list_ok else []
-        if not parsed:
-            discovery_status = "fallback"
-            discovery_error = (j_err or l_err or "gemini models probe returned no models").splitlines()[-1][:200]
-            parsed = _build_static_models(
-                "gemini",
-                _GEMINI_FALLBACK_MODELS,
-                available=is_authed,
-                discovery_source="fallback",
-                checked_at=now,
-            )
-
-    models = [item.model_copy(update={"available": is_authed}) for item in parsed]
-    if is_authed:
-        status: DiscoveryProviderStatus = "authenticated"
-        detail = f"Found at {executable} ({len(models)} models)"
-    else:
-        status = "unauthenticated"
-        detail = "gemini CLI found, but no subscription OAuth/GCA/Vertex credentials configured"
-    return DiscoveryResult(
-        provider_id="gemini",
-        status=status,
-        detail=detail,
-        models=models,
-        discovery_status=discovery_status,
-        discovery_error=discovery_error,
-        version=version,
         checked_at=now,
     )
 
@@ -1391,8 +1186,6 @@ async def discover_provider_models(
     now = _utc_now()
     if pid == "agy":
         return await _discover_agy(timeout=timeout if timeout is not None else 8.0, now=now)
-    if pid == "gemini":
-        return await _discover_gemini(timeout=timeout if timeout is not None else 8.0, now=now)
     if pid == "copilot":
         return await _discover_copilot(timeout=timeout if timeout is not None else 5.0, now=now)
     if pid == "claude":

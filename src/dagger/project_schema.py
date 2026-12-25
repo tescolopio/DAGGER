@@ -226,7 +226,7 @@ class ProjectAIAttempt(StrictModel):
     reason: str = ""
     latency_ms: int = Field(default=0, ge=0)
     generation_method: Literal["native_json_schema", "native_json_object", "prompt_json", "unknown"] = "unknown"
-    error_category: Literal["provider_http_5xx", "provider_failure", "timeout"] | None = None
+    error_category: Literal["provider_http_5xx", "provider_failure", "timeout", "local_invocation", "subscription_auth_unavailable"] | None = None
     finish_reason: Literal["stop", "length", "content_filter", "tool_calls", "unknown"] | None = None
     response_length: int | None = Field(default=None, ge=0)
     validation_errors: list[ProjectAIValidationError] = Field(default_factory=list)

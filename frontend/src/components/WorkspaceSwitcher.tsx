@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { ensureSession } from '../api';
+import { sessionFetch } from '../api';
 
 type Board = { id: string; path: string };
 type Boards = { active_id: string; workspaces: Board[] };
@@ -11,7 +11,7 @@ export default function WorkspaceSwitcher({ onNewProject }: { onNewProject?: () 
 
   useEffect(() => {
     const controller = new AbortController();
-    ensureSession().then(() => fetch('/api/workspaces', { signal: controller.signal }))
+    sessionFetch('/api/workspaces', { signal: controller.signal })
       .then(async response => {
         if (response.status === 404) return; // Single-project server.
         if (!response.ok) throw new Error('Could not load workspaces');
@@ -27,17 +27,16 @@ export default function WorkspaceSwitcher({ onNewProject }: { onNewProject?: () 
     setError('');
     setBusy(true);
     try {
-      await ensureSession();
       if (id === 'add') {
         const path = window.prompt('Local project directory')?.trim();
         if (!path) return;
-        const added = await fetch('/api/workspaces', {
+        const added = await sessionFetch('/api/workspaces', {
           method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ path }),
         });
         if (!added.ok) throw new Error('Could not add workspace. Check the directory path.');
         id = (await added.json() as Board).id;
       }
-      const response = await fetch(`/api/workspaces/${encodeURIComponent(id)}/switch`, { method: 'POST' });
+      const response = await sessionFetch(`/api/workspaces/${encodeURIComponent(id)}/switch`, { method: 'POST' });
       if (!response.ok) throw new Error('Could not open workspace');
       // Discard prior board state, in-flight requests and the old graph connection.
       const url = new URL(window.location.href);

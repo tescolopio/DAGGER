@@ -248,6 +248,17 @@ def create_project_router(
             safe_message_body,
         )
 
+    def _local_invocation_failure_detail(exc: Exception) -> str:
+        if isinstance(exc, ProjectAIExecutionError) and exc.provenance:
+            details = [
+                f"{attempt.provider_id}: {attempt.reason}"
+                for attempt in exc.provenance.attempts
+                if attempt.error_category == "local_invocation"
+            ]
+            if details:
+                return " Local invocation diagnostics: " + "; ".join(details)
+        return ""
+
     async def _record_ai_failure(db: Any, project_id: str, operation: str, exc: Exception) -> None:
         provenance = getattr(exc, "provenance", None)
         await db.projects.record_audit_event(
@@ -550,7 +561,7 @@ def create_project_router(
                 await _record_ai_failure(db, project_id, "discovery", exc)
                 raise HTTPException(
                     status_code=503,
-                    detail="AI-driven discovery failed; no template fallback was used.",
+                    detail="AI-driven discovery failed; no template fallback was used." + _local_invocation_failure_detail(exc),
                 ) from exc
 
             new_prompts = [question.prompt.strip().casefold() for question in response.questions]
@@ -1014,7 +1025,7 @@ def create_project_router(
                 )
             except Exception as exc:
                 await _record_ai_failure(db, project_id, "planning", exc)
-                detail = "AI-driven planning failed; no template fallback was used."
+                detail = "AI-driven planning failed; no template fallback was used." + _local_invocation_failure_detail(exc)
                 if (
                     isinstance(exc, ProjectAIExecutionError)
                     and exc.provenance is not None

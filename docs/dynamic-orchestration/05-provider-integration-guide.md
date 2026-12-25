@@ -18,7 +18,7 @@ For deterministic testing and benchmarking without network calls, use `Simulated
 
 - **`OpenAICodexAdapter`** (`provider_discovery.py:230`): Codex CLI subscription + OpenAI API.
 - **`AnthropicClaudeAdapter`** (`provider_discovery.py:241`): Claude Code CLI subscription + Anthropic API.
-- **`GoogleGeminiAdapter`** (`provider_discovery.py:252`): Gemini CLI / AGY subscription + Gemini API.
+- **`AgyAdapter`** (`provider_discovery.py`): Antigravity CLI subscription.
 - **`GitHubCopilotAdapter`** (`provider_discovery.py:263`): Copilot CLI local auth / token.
 - **`OllamaAdapter`** (`provider_discovery.py:274`): Local inference at `http://127.0.0.1:11434` (zero API cost).
 - **`LMStudioAdapter`** (`provider_discovery.py:343`): Local inference at `http://127.0.0.1:1234/v1` (zero API cost).
@@ -31,16 +31,11 @@ For deterministic testing and benchmarking without network calls, use `Simulated
 Discovery and CLI execution check `DAGGER_<PROVIDER>_EXECUTABLE` first (for
 example, `DAGGER_CODEX_EXECUTABLE`), then `PATH`. An explicit value must be an
 absolute path to an executable file; an invalid value does not fall back.
-For Claude, Codex, Copilot, and Gemini, a missing PATH entry also triggers
+For Claude, Codex, and Copilot, a missing PATH entry also triggers
 searches of `NVM_BIN`, `NVM_DIR/current/bin`, and installed Node versions
 under `NVM_DIR/versions/node` (defaulting to `~/.nvm`). The newest numeric
 version is tried first after the active locations. Relative NVM paths are
-ignored. For Gemini, DAGGER checks that the resolved executable matches the
-`gemini` entry in an `@google/gemini-cli` npm package before executing it.
-An unrelated PATH entry is skipped in favor of a compatible NVM installation.
-Explicit Gemini overrides must also point to that package entry; standalone
-wrappers or binaries without matching npm metadata are not currently supported.
-Package metadata is an identity check, not a guarantee of trust or safety.
+ignored.
 DAGGER adds the selected
 binary directory to the subprocess PATH for `env`-based Node shebangs; it
 does not modify the parent shell.

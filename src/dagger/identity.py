@@ -85,6 +85,19 @@ class LocalIdentityStore:
         )
         return not rows
 
+    async def active_instance_owner(self, principal_id: str | None = None) -> Principal | None:
+        conn = await self._conn()
+        async with conn.execute(
+            "SELECT principal_id, kind, display_name, username, instance_owner "
+            "FROM identity_principals WHERE kind = 'human' AND instance_owner = 1 "
+            "AND disabled_at IS NULL AND (? IS NULL OR principal_id = ?)",
+            (principal_id, principal_id),
+        ) as cursor:
+            rows = await cursor.fetchall()
+        if len(rows) != 1:
+            return None
+        return _principal_from_row(rows[0])
+
     async def enroll_first_owner(
         self, username: str, display_name: str, password: str
     ) -> Principal:

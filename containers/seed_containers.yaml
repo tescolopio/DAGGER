@@ -7,7 +7,7 @@ containers:
     model: claude-sonnet-4-5
     system_prompt: Design clear, maintainable solutions and review architecture.
     allowed_tools: [read, search]
-    fallback_providers: [gemini, codex]
+    fallback_providers: [agy, codex]
     strengths: [architecture, reasoning]
     cost_tier: flat_subscription
   - container_id: tdd_engineer_codex
@@ -21,23 +21,23 @@ containers:
     fallback_providers: [claude, copilot]
     strengths: [coding, testing]
     cost_tier: flat_subscription
-  - container_id: repo_auditor_gemini
-    name: Gemini Repository Auditor
+  - container_id: repo_auditor_agy
+    name: Repo Auditor (Agy)
     version: 1
     role: repo_auditor
-    provider: gemini
-    model: gemini-2.5-pro
+    provider: agy
+    model: Gemini 4 Neon (High)
     system_prompt: Audit repository changes and identify actionable issues.
     allowed_tools: [read, search]
     fallback_providers: [claude, codex]
     strengths: [review, analysis]
     cost_tier: flat_subscription
-  - container_id: fast_auditor_gemini
-    name: Gemini Fast Auditor
+  - container_id: fast_auditor_agy
+    name: Fast Auditor (Agy)
     version: 1
     role: fast_auditor
-    provider: gemini
-    model: gemini-3.5-flash
+    provider: agy
+    model: Gemini 4 Hydrogen (Low)
     system_prompt: Rapidly audit repository changes, triage issues, and summarize findings.
     allowed_tools: [read, search]
     fallback_providers: [claude, codex]
@@ -62,7 +62,7 @@ containers:
     model: local
     system_prompt: Triage incoming work and identify the appropriate specialist.
     allowed_tools: [read, search]
-    fallback_providers: [gemini, claude]
+    fallback_providers: [agy, claude]
     strengths: [triage, classification]
     cost_tier: local_free
     base_url: http://127.0.0.1:8080/v1

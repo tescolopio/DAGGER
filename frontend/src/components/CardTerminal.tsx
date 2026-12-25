@@ -7,7 +7,6 @@ type FilterTab = 'all' | 'handoffs' | 'dialogue' | 'terminal' | 'system';
 const PROVIDER_COLORS: Record<string, string> = {
   claude: '#d97757',
   codex: '#10a37f',
-  gemini: '#4285f4',
   copilot: '#8b5cf6',
   agy: '#ec4899',
   groq: '#f59e0b',
@@ -21,7 +20,7 @@ function getProviderColor(provider?: string | null, nodeId?: string | null): str
   for (const val of candidates) {
     if (val.includes('claude') || val.includes('anthropic')) return PROVIDER_COLORS.claude;
     if (val.includes('codex') || val.includes('openai')) return PROVIDER_COLORS.codex;
-    if (val.includes('gemini') || val.includes('google')) return PROVIDER_COLORS.gemini;
+    if (val.includes('gemini') || val.includes('google')) return PROVIDER_COLORS.agy;
     if (val.includes('copilot') || val.includes('github')) return PROVIDER_COLORS.copilot;
     if (val.includes('agy') || val.includes('antigravity')) return PROVIDER_COLORS.agy;
     if (val.includes('groq')) return PROVIDER_COLORS.groq;

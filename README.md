@@ -6,7 +6,18 @@ atomic filesystem blackboard, and a live execution graph.
 
 ## Setup
 
-Install Python 3.11 or newer, [uv](https://docs.astral.sh/uv/), and Node.js.
+You need Git, Python 3.11 or newer, [uv](https://docs.astral.sh/uv/) and
+Node.js 18, 20 or 22+ on Linux, WSL or macOS. Clone the repository:
+
+```sh
+git clone https://github.com/tescolopio/DAGGER.git
+cd DAGGER
+```
+
+`external/SkillForge` is a private submodule used to maintain the bundled
+skills. The skills are already committed, so DAGGER runs without it; skip
+`--recurse-submodules`.
+
 From the repository root, build the UI and install the `dagger` command:
 
 ```sh
@@ -17,6 +28,22 @@ uv tool install --editable .
 The install is editable, so `dagger` always runs this checkout: pull or edit
 the code and the command picks it up (rebuild the UI after frontend changes).
 Remove it with `uv tool uninstall dagger-control-plane`.
+
+### First run
+
+Sign in to at least one provider CLI (see [Providers](#providers)), then from
+the project you want agents to work on:
+
+```sh
+dagger identity enroll-owner   # once, in an interactive terminal
+dagger doctor                  # check the installation
+dagger                         # start and open the UI
+```
+
+In **Project Overview → Trusted provider execution**, discover providers,
+select the ones you trust to run locally and save. To skip sign-in on a
+single-user machine, run `dagger identity local-trust enable`. Any local
+process or agent can then act as the Project Owner.
 
 ### Updating
 
@@ -68,7 +95,7 @@ Override locations with `DAGGER_HOME` (default `~/.dagger`),
 
 ## Providers
 
-Install and authenticate any desired official `claude`, `codex`, `gemini`, and
+Install and authenticate any desired official `claude`, `codex`, `agy`, and
 `copilot` CLIs locally using their subscription login flows. DAGGER launches
 these binaries as subprocesses and removes their corresponding metered API key
 environment variables from the child environment. An OpenAI-compatible local
@@ -100,14 +127,15 @@ it off.
 | `claude` | `--mcp-config` + `--strict-mcp-config` per run | `--disallowedTools` |
 | `copilot` | `--additional-mcp-config` per run | `--deny-tool` |
 | `codex` | `-c mcp_servers.codescalpel.*` per run | `--sandbox read-only` |
-| `gemini` | DAGGER extension, selected with `-e` | read-only extension + `--approval-mode plan` |
 | `agy` | user-level `agy mcp add` | `--mode plan` |
 
-Gemini and agy can't receive an MCP server per run, so link them once with
-`./scripts/setup_codescalpel_clis.sh`. Gemini also refuses to run headless in a
-folder it doesn't trust: trust the target project once by opening `gemini` there
-interactively. Code Scalpel creates a `.code-scalpel/` directory in the target
-project, so add it to that project's `.gitignore`.
+agy can't receive an MCP server per run, so register Code Scalpel once with
+`./scripts/setup_codescalpel_clis.sh`. Code Scalpel creates a `.code-scalpel/`
+directory in the target project, so add it to that project's `.gitignore`.
+
+The Gemini CLI is no longer supported; saved `gemini` containers load as `agy`.
+Because agy silently truncates very long prompts, DAGGER sends it at most
+150 KB and routes larger work to another provider.
 
 ## Security
 
@@ -126,3 +154,7 @@ loopback unless you add and verify stronger access controls.
 uv run pytest -v
 cd frontend && npm run build
 ```
+
+## License
+
+[MIT](LICENSE)

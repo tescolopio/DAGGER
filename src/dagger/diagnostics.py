@@ -598,12 +598,19 @@ async def _assess_invariants(workspace: Path, db: DatabaseManager) -> list[Invar
 
     # 7. SkillForge integrity
     sf_dir = paths.install_root() / "external" / "SkillForge"
-    sf_ok = sf_dir.is_dir() and (sf_dir / "skills").is_dir() and (sf_dir / "tools" / "validate_skills.py").is_file()
+    # The submodule is private and only maintains the skills already committed here, so a
+    # clone without it is healthy. A partial checkout is not.
+    sf_absent = not sf_dir.is_dir() or not any(sf_dir.iterdir())
+    sf_ok = sf_absent or ((sf_dir / "skills").is_dir() and (sf_dir / "tools" / "validate_skills.py").is_file())
     invariants.append(
         InvariantDiagnostic(
             name="skillforge_integrity",
             ok=sf_ok,
-            detail=f"SkillForge present at {sf_dir}" if sf_ok else f"SkillForge missing or incomplete at {sf_dir}",
+            detail=(
+                "Optional SkillForge submodule not installed" if sf_absent
+                else f"SkillForge present at {sf_dir}" if sf_ok
+                else f"SkillForge incomplete at {sf_dir}"
+            ),
         )
     )
 

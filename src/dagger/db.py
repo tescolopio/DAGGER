@@ -25,6 +25,7 @@ from .dynamic.models import (
 )
 from .project_db import ProjectLifecycleStore, run_project_lifecycle_migrations
 from .schema import (
+    RETIRED_PROVIDERS,
     AgentContainer,
     AvailableModel,
     EndpointCapability,
@@ -575,7 +576,6 @@ class DatabaseManager:
         sub_limits = {
             "claude": (45, 200),
             "codex": (45, 200),
-            "gemini": (60, 300),
             "copilot": (50, 250),
             "agy": (60, 300),
         }
@@ -930,7 +930,9 @@ class DatabaseManager:
 
     async def list_dynamic_providers(self) -> list[ProviderDescriptor]:
         rows = await self._read("SELECT data FROM dynamic_providers ORDER BY provider_id")
-        return [ProviderDescriptor.model_validate_json(row[0]) for row in rows]
+        providers = [ProviderDescriptor.model_validate_json(row[0]) for row in rows]
+        # Rows saved before a CLI was retired must never be routed to again.
+        return [item for item in providers if item.provider_id not in RETIRED_PROVIDERS]
 
     # --- model_capability_profiles ---
 

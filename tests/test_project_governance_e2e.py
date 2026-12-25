@@ -575,7 +575,7 @@ def test_decisions_inbox_change_request_preserves_done_work_and_csrf(tmp_path: P
         h = _authenticate_owner(client)
 
         # Unauthenticated mutation rejected (401)
-        client.cookies.delete("dagger_identity")
+        client.cookies.delete("dagger_identity_80")
         assert client.post("/api/projects", json={"name": "NoAuth"}).status_code == 401
         h = _authenticate_owner(client)
 

@@ -22,7 +22,6 @@ from dagger.dynamic.provider_discovery import (
     AnthropicClaudeAdapter,
     CustomProviderAdapter,
     GitHubCopilotAdapter,
-    GoogleGeminiAdapter,
     LMStudioAdapter,
     LocalInferenceAdapter,
     OllamaAdapter,
@@ -79,7 +78,6 @@ async def test_subscription_adapters_without_api_keys(monkeypatch: pytest.Monkey
         for adapter, expected_group in [
             (OpenAICodexAdapter(), "openai_chatgpt_sub"),
             (AnthropicClaudeAdapter(), "anthropic_claude_sub"),
-            (GoogleGeminiAdapter(), "google_gemini_sub"),
             (GitHubCopilotAdapter(), "github_copilot_sub"),
         ]:
             desc = await adapter.discover()

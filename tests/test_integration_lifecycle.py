@@ -199,7 +199,7 @@ async def test_read_only_repo_auditor_materializes_pm_approved_artifact_and_inje
 
     class FakeGeminiProvider(BaseProvider):
         def __init__(self):
-            super().__init__("gemini")
+            super().__init__("agy")
 
         async def run(self, container, task):
             payload = json.loads(task.prompt)
@@ -245,11 +245,11 @@ async def test_read_only_repo_auditor_materializes_pm_approved_artifact_and_inje
         })
 
     registry = ProviderRegistry(defaults=False)
-    registry.register("gemini", FakeGeminiProvider())
+    registry.register("agy", FakeGeminiProvider())
 
     seed_path = ROOT / "containers" / "seed_containers.yaml"
     async with DatabaseManager(tmp_path / "board.sqlite", seed_path=seed_path) as db:
-        auditor = await db.get_container("repo_auditor_gemini")
+        auditor = await db.get_container("repo_auditor_agy")
         architect = await db.get_container("architect_claude")
         assert auditor is not None and auditor.allowed_tools == ["read", "search"]
         assert architect is not None and architect.allowed_tools == ["read", "search"]
@@ -272,7 +272,7 @@ async def test_read_only_repo_auditor_materializes_pm_approved_artifact_and_inje
 
         assert len(seen_calls) == 2
         first_container, first_payload = seen_calls[0]
-        assert first_container.container_id == "fast_auditor_gemini"
+        assert first_container.container_id == "fast_auditor_agy"
         assert first_container.allowed_tools == ["read", "search"]
         assert "README.md" in first_payload["context_files"]
         assert "src/app.py" in first_payload["context_files"]
@@ -291,7 +291,7 @@ async def test_read_only_repo_auditor_materializes_pm_approved_artifact_and_inje
         assert any(log["node_id"] == "handoff_transcript" and "FINDINGS" in log["text"] for log in logs)
 
         # Persisted container still has strictly read-only tools and milestones carry allowed_write_paths.
-        persisted_auditor = await db.get_container("fast_auditor_gemini")
+        persisted_auditor = await db.get_container("fast_auditor_agy")
         assert persisted_auditor.allowed_tools == ["read", "search"]
         persisted_task = await db.get_task("run-ro-audit")
         assert [m.allowed_write_paths for m in persisted_task.milestones] == [
@@ -310,13 +310,13 @@ async def test_read_only_materialization_rejects_path_traversal_and_symlink_esca
 
     class StaticProvider(BaseProvider):
         def __init__(self):
-            super().__init__("gemini")
+            super().__init__("agy")
 
         async def run(self, container, task):
             return "sensitive output"
 
     registry = ProviderRegistry(defaults=False)
-    registry.register("gemini", StaticProvider())
+    registry.register("agy", StaticProvider())
 
     seed_path = ROOT / "containers" / "seed_containers.yaml"
     async with DatabaseManager(tmp_path / "board.sqlite", seed_path=seed_path) as db:
@@ -416,7 +416,7 @@ async def test_orchestrator_duplicate_dod_failure_short_circuits_before_third_ho
 
     class NoOpProvider(BaseProvider):
         def __init__(self):
-            super().__init__("gemini")
+            super().__init__("agy")
 
         async def run(self, container, task):
             worker_calls.append((task.parent_task_id, task.hop_count))
@@ -451,7 +451,7 @@ async def test_orchestrator_duplicate_dod_failure_short_circuits_before_third_ho
         })
 
     registry = ProviderRegistry(defaults=False)
-    registry.register("gemini", NoOpProvider())
+    registry.register("agy", NoOpProvider())
 
     seed_path = ROOT / "containers" / "seed_containers.yaml"
     async with DatabaseManager(tmp_path / "board.sqlite", seed_path=seed_path) as db:
@@ -475,9 +475,9 @@ async def test_orchestrator_duplicate_dod_failure_short_circuits_before_third_ho
 async def test_tiered_container_routing_selects_lightweight_for_audit_and_heavy_for_coding(tmp_path):
     seed_path = ROOT / "containers" / "seed_containers.yaml"
     async with DatabaseManager(tmp_path / "board.sqlite", seed_path=seed_path) as db:
-        fast = await db.get_container("fast_auditor_gemini")
+        fast = await db.get_container("fast_auditor_agy")
         assert fast is not None
-        assert fast.model == "gemini-3.5-flash"
+        assert fast.model == "Gemini 4 Hydrogen (Low)"
         assert fast.allowed_tools == ["read", "search"]
 
         orchestrator = Orchestrator(
@@ -492,7 +492,7 @@ async def test_tiered_container_routing_selects_lightweight_for_audit_and_heavy_
             required_skills=["review", "analysis"],
             dod=DefinitionOfDone(acceptance_criteria=["ok"]),
         )
-        assert (await orchestrator.select(review_milestone)).container_id == "fast_auditor_gemini"
+        assert (await orchestrator.select(review_milestone)).container_id == "fast_auditor_agy"
 
         triage_milestone = MilestoneTask(
             milestone_id="m-triage",

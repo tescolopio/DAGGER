@@ -342,3 +342,26 @@ async def test_copilot_probe_prefers_universal_models_and_omits_default_model(tm
             mock_probe.assert_awaited_once_with("copilot", None)
     finally:
         await db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("partial", "healthy"), [(False, True), (True, False)])
+async def test_skillforge_submodule_is_optional_but_not_half_installed(tmp_path: Path, partial, healthy) -> None:
+    install_root = tmp_path / "dagger-install"
+    skillforge = install_root / "external" / "SkillForge"
+    skillforge.mkdir(parents=True)  # an uninitialised submodule is an empty directory
+    if partial:
+        (skillforge / "README.md").write_text("partial\n", encoding="utf-8")
+    db = DatabaseManager(tmp_path / "dagger.sqlite3")
+    await db.initialize()
+    try:
+        with (
+            patch("dagger.diagnostics.discover_provider_models", new_callable=AsyncMock, side_effect=_mock_discovery),
+            patch("dagger.diagnostics.resolve_cli_executable", return_value=None),
+            patch("dagger.paths.install_root", return_value=install_root),
+        ):
+            report = await run_system_assessment(tmp_path, db, live_probes=False)
+        check = next(item for item in report.invariants if item.name == "skillforge_integrity")
+        assert check.ok is healthy
+    finally:
+        await db.close()

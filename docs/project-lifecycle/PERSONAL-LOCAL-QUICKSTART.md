@@ -94,11 +94,11 @@ allowance data as unavailable; it does not infer a quota or reset window.
 To refresh one provider from the CLI:
 
 ```sh
-dagger --project "$PWD" discover gemini
+dagger --project "$PWD" discover agy
 ```
 
-Replace `gemini` with a supported provider ID such as `claude`, `codex`,
-`copilot`, or `agy`. Discovery probes the provider CLI and catalog; it does
+Replace `agy` with a supported provider ID such as `claude`, `codex`,
+or `copilot`. Discovery probes the provider CLI and catalog; it does
 not send a model-generation prompt. For login, use the provider's supported
 interactive authentication flow or the provider's **Sign In / Re-Auth**
 action. `dagger refresh` refreshes DAGGER's agent catalog; it is not the
@@ -130,6 +130,48 @@ dagger identity enroll-owner
 Use a unique passphrase. Do not enroll an actual owner automatically during
 testing. DAGGER's local identity is not enterprise SSO or proof of a person's
 identity outside this local application.
+
+### Optional trusted local access
+
+For a trusted single-user machine, you can opt out of DAGGER's sign-in for
+this workspace after enrolling an owner:
+
+```sh
+dagger --project /path/to/existing-repository identity local-trust enable
+dagger --project /path/to/existing-repository identity local-trust status
+```
+
+The setting persists across restarts. Local clients can act as the enrolled
+owner without a password, including approving plans and authorizing execution.
+Local agents running as your user can also impersonate that owner, so this mode
+does not prevent an agent from authorizing its own work. Use it only if you
+accept that limitation and trust local users and processes. Activity is
+attributed to the owner, not proof that a human initiated it. It applies only to
+`PERSONAL_LOCAL`; project membership and explicit approval actions still apply.
+The UI displays a warning while it is active.
+
+Restore sign-in with:
+
+```sh
+dagger --project /path/to/existing-repository identity local-trust disable
+```
+
+### Background API session recovery
+
+The dashboard renews its background API session after a backend restart or
+session rejection. Concurrent requests share renewal; browser tabs coordinate
+through an origin-scoped lock when supported. Read-only requests are retried
+once after renewal. State-changing requests, including approval and development
+authorization, are never replayed automatically: inspect their outcome before
+submitting them again. Genuine identity or permission failures remain errors.
+Trusted-local mode does not require interactive sign-in during recovery.
+
+Session and identity cookies are scoped by localhost port because browser
+cookies otherwise ignore ports. After upgrading from older, unscoped cookies,
+users with normal identity authentication may need to sign in once again.
+Keep each instance on a distinct port and refresh tabs after upgrading the UI.
+Successful dashboard polling clears stale polling errors without clearing
+unrelated action errors.
 
 ## Development checks
 

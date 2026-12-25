@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import ipaddress
+import json
 import logging
 import os
 import re
@@ -58,6 +60,7 @@ from dagger.schema import (
 )
 from dagger.providers import ProviderError, ProviderRegistry
 from dagger.providers.cli_runners import AgyCliRunner
+from dagger.providers.base import ProviderInvocationError
 from dagger.project_ai import (
     ProjectAIExecution,
     ProjectAIProviderError,
@@ -79,7 +82,6 @@ from dagger.providers.discovery import (
     DiscoveryResult,
     discover_provider_models,
     has_copilot_local_auth,
-    has_gemini_subscription_auth,
 )
 from dagger.providers.executables import resolve_cli_executable
 from dagger.vault import get_base_url, get_vault_credential, save_provider_credentials
@@ -212,7 +214,7 @@ def _infer_service_provider(container: AgentContainer) -> str:
         pass
     if container.cost_tier == "local_free":
         return "local"
-    if container.provider in ("claude", "codex", "gemini", "copilot", "agy"):
+    if container.provider in ("claude", "codex", "copilot", "agy"):
         return container.provider
     cid = container.container_id.lower()
     burl = (container.base_url or "").lower()
@@ -350,6 +352,11 @@ def _persist_api_token(data_path: Path | None, token: str) -> None:
         os.chmod(token_file, 0o600)
 
 
+def _instance_cookie_name(request: HTTPConnection, name: str) -> str:
+    port = request.url.port or (443 if request.url.scheme in {"https", "wss"} else 80)
+    return f"{name}_{port}"
+
+
 def _verify_api_token(request: HTTPConnection, expected_token: str | None) -> bool:
     if not expected_token:
         return True
@@ -360,7 +367,7 @@ def _verify_api_token(request: HTTPConnection, expected_token: str | None) -> bo
     if not provided:
         provided = request.headers.get("x-dagger-token", "").strip() or None
     if not provided:
-        provided = request.cookies.get("dagger_session", "").strip() or None
+        provided = request.cookies.get(_instance_cookie_name(request, "dagger_session"), "").strip() or None
     return bool(provided and hmac.compare_digest(provided, expected_token))
 
 
@@ -456,7 +463,7 @@ def _is_loopback_origin(url_value: str) -> bool:
 
 
 def _project_ai_unmetered_container(container: AgentContainer, provider_id: str) -> bool:
-    if provider_id in {"claude", "codex", "gemini", "copilot", "agy"}:
+    if provider_id in {"claude", "codex", "copilot", "agy"}:
         return (
             container.provider == provider_id
             and container.cost_tier == "flat_subscription"
@@ -833,7 +840,7 @@ def create_app(
         identity_store = getattr(app.state, "identity_store", None)
         if identity_store is not None:
             principal = await identity_store.authenticate_session(
-                request.cookies.get("dagger_identity")
+                request.cookies.get(_instance_cookie_name(request, "dagger_identity"))
             )
             if principal is None:
                 authorization = request.headers.get("authorization", "")
@@ -842,11 +849,38 @@ def create_app(
         legacy_authenticated = _verify_api_token(
             request, getattr(app.state, "api_auth_token", None)
         )
+        local_trust_mode = False
+        if (
+            legacy_authenticated and identity_store is not None
+            and deployment_profile == "PERSONAL_LOCAL" and request.client is not None
+        ):
+            try:
+                loopback_peer = ipaddress.ip_address(request.client.host).is_loopback
+            except ValueError:
+                loopback_peer = False
+            if loopback_peer:
+                try:
+                    trust = json.loads((data_path / "local-trust.json").read_text(encoding="utf-8"))
+                except FileNotFoundError:
+                    trust = None
+                except (OSError, ValueError):
+                    logger.exception("Could not read local trust configuration")
+                    return JSONResponse(status_code=503, content={"detail": "Invalid local trust configuration"})
+                if trust is not None:
+                    if not isinstance(trust, dict) or not isinstance(trust.get("owner_id"), str):
+                        return JSONResponse(status_code=503, content={"detail": "Invalid local trust configuration"})
+                    trusted_owner = await identity_store.active_instance_owner(trust["owner_id"])
+                    if trusted_owner is None:
+                        return JSONResponse(status_code=503, content={"detail": "Trusted local owner is unavailable"})
+                    if principal is None:
+                        principal = trusted_owner
+                    local_trust_mode = True
         if principal is None and legacy_authenticated:
             principal = Principal(
                 "local-api-service", "service", "Legacy local API service"
             )
         request.state.principal = principal
+        request.state.local_trust_mode = local_trust_mode
 
         open_auth_paths = {
             "/api/auth/session",
@@ -945,7 +979,7 @@ def create_app(
         response = JSONResponse({"authenticated": True})
         if expected_token:
             response.set_cookie(
-                key="dagger_session",
+                key=_instance_cookie_name(request, "dagger_session"),
                 value=expected_token,
                 httponly=True,
                 samesite="strict",
@@ -958,6 +992,7 @@ def create_app(
         principal = getattr(request.state, "principal", None)
         return {
             "authenticated": principal is not None and principal.kind != "service",
+            "local_trust_mode": getattr(request.state, "local_trust_mode", False),
             "identity": (
                 {
                     "id": principal.principal_id,
@@ -992,7 +1027,7 @@ def create_app(
             }
         )
         response.set_cookie(
-            key="dagger_identity",
+            key=_instance_cookie_name(request, "dagger_identity"),
             value=token,
             httponly=True,
             secure=request.url.scheme == "https",
@@ -1027,7 +1062,7 @@ def create_app(
             }
         )
         response.set_cookie(
-            key="dagger_identity",
+            key=_instance_cookie_name(request, "dagger_identity"),
             value=token,
             httponly=True,
             secure=request.url.scheme == "https",
@@ -1039,9 +1074,9 @@ def create_app(
 
     @app.post("/api/auth/logout")
     async def auth_logout(request: Request):
-        await app.state.identity_store.logout(request.cookies.get("dagger_identity"))
+        await app.state.identity_store.logout(request.cookies.get(_instance_cookie_name(request, "dagger_identity")))
         response = JSONResponse({"authenticated": False, "identity": None})
-        response.delete_cookie("dagger_identity", path="/", samesite="strict")
+        response.delete_cookie(_instance_cookie_name(request, "dagger_identity"), path="/", samesite="strict")
         return response
 
     @app.post("/api/projects/{project_id}/agents", status_code=201)
@@ -1326,16 +1361,6 @@ def create_app(
             elif last_disc is not None:
                 status = last_disc.status
                 detail = last_disc.detail
-            elif pid == "gemini":
-                if not has_gemini_subscription_auth():
-                    status = "unauthenticated"
-                    detail = "gemini CLI found, but no subscription OAuth/GCA/Vertex credentials configured"
-                elif prov_caps and not any(item.healthy for item in prov_caps):
-                    status = "expired"
-                    detail = f"{binary} found at {found}, but health check failed"
-                else:
-                    status = "authenticated"
-                    detail = f"Found at {found}"
             elif pid == "copilot":
                 if prov_caps and any(item.healthy for item in prov_caps):
                     status = "authenticated"
@@ -1564,7 +1589,7 @@ def create_app(
     @app.post("/api/providers/{provider_id}/login")
     async def provider_login(provider_id: str):
         pid = provider_id.strip().lower()
-        if pid in ("agy", "gemini"):
+        if pid == "agy":
             if not resolve_cli_executable(pid):
                 raise HTTPException(status_code=400, detail=f"{pid} binary not found in PATH")
             refresh_fn = getattr(app.state.generator, "refresh_provider", None)
@@ -1593,19 +1618,11 @@ def create_app(
                     "available_models": avail_models,
                     "provider_status": status_obj.model_dump(mode="json"),
                 }
-            if pid == "agy":
-                guidance = (
-                    "Antigravity CLI (`agy`) does not provide a non-interactive login subcommand.\n"
-                    "Sign in through your local Antigravity IDE / CLI session so `agy models` succeeds, "
-                    'then click "Check Login Status" to verify authentication and discover available models.'
-                )
-            else:
-                guidance = (
-                    "Gemini CLI requires an interactive terminal for Google OAuth sign-in.\n"
-                    "Run `gemini` once in an interactive terminal to sign in with your Google subscription "
-                    "(stored in ~/.gemini/settings.json and ~/.gemini/oauth_creds.json), "
-                    'then click "Check Login Status" to verify authentication and discover available models.'
-                )
+            guidance = (
+                "Antigravity CLI (`agy`) does not provide a non-interactive login subcommand.\n"
+                "Sign in through your local Antigravity IDE / CLI session so `agy models` succeeds, "
+                'then click "Check Login Status" to verify authentication and discover available models.'
+            )
             return {
                 "provider_id": pid,
                 "status": "manual_action_required",
@@ -1949,7 +1966,7 @@ def create_app(
         capabilities = await app.state.db.list_capabilities()
         provider_models = await app.state.db.list_provider_models()
 
-        cli_providers = {"claude", "codex", "gemini", "copilot", "agy"}
+        cli_providers = {"claude", "codex", "copilot", "agy"}
         api_providers = {"groq", "local", "api", "ollama", "lmstudio"}
         allowed_providers = cli_providers | api_providers
 
@@ -2099,7 +2116,9 @@ def create_app(
             except Exception as exc:
                 if execution_metadata is not None:
                     execution_metadata["error_category"] = (
-                        "provider_http_5xx"
+                        "local_invocation"
+                        if isinstance(exc, ProviderInvocationError)
+                        else "provider_http_5xx"
                         if isinstance(exc, ProviderError)
                         and re.fullmatch(r"API provider returned HTTP 5\d\d", str(exc))
                         else "timeout"
@@ -2107,6 +2126,8 @@ def create_app(
                         and re.fullmatch(r"[a-z]+ timed out after [0-9.]+s", str(exc))
                         else "provider_failure"
                     )
+                    if isinstance(exc, ProviderInvocationError):
+                        execution_metadata["local_invocation_detail"] = str(exc)
                 last_exc = exc
         raise HTTPException(status_code=502, detail=redact_secrets(f"Read-only LLM execution failed: {last_exc}"))
 
@@ -2122,8 +2143,6 @@ def create_app(
         structured_output_mode: Literal["auto", "json_object"],
     ) -> ProjectAIProviderResult:
         metadata: dict[str, Any] = {}
-        if provider_id == "gemini" and not has_gemini_subscription_auth():
-            raise ProjectAIProviderError("unknown", "subscription_auth_unavailable")
         try:
             output, used_provider, used_model = await execute_read_only(
                 prompt,
@@ -2141,6 +2160,7 @@ def create_app(
             raise ProjectAIProviderError(
                 metadata.get("generation_method", "unknown"),
                 metadata.get("error_category", "provider_failure"),
+                local_invocation_detail=metadata.get("local_invocation_detail"),
             ) from exc
         if used_provider != provider_id or used_model != model:
             raise RuntimeError("Provider execution did not match the dynamic assignment")
@@ -3242,7 +3262,7 @@ def create_standalone_app(project: str | Path | None = None, *, generator_factor
         response = JSONResponse({"authenticated": True})
         if expected_token:
             response.set_cookie(
-                key="dagger_session",
+                key=_instance_cookie_name(request, "dagger_session"),
                 value=expected_token,
                 httponly=True,
                 samesite="strict",

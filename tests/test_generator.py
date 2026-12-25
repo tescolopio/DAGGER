@@ -41,8 +41,8 @@ async def test_refresh_probes_persists_and_exports(tmp_path, monkeypatch):
         monkeypatch.setattr(generator, "discover_web", research)
         containers = await generator.refresh_catalog()
         assert {item.container_id for item in containers} == {
-            "architect_claude", "tdd_engineer_codex", "repo_auditor_gemini",
-            "fast_auditor_gemini", "fast_auditor_agy", "repo_auditor_agy",
+            "architect_claude", "tdd_engineer_codex", "repo_auditor_agy",
+            "fast_auditor_agy", "fast_auditor_agy", "repo_auditor_agy",
             "agy_swarm_squad", "copilot_patcher", "local_triage",
         }
         capabilities = {item.provider: item for item in await db.list_capabilities()}

@@ -17,13 +17,12 @@ const SYSTEM_CONTROL_NODES = new Set([
   'start',
 ]);
 
-const PROVIDER_ORDER = ['claude', 'codex', 'gemini', 'copilot', 'agy', 'groq', 'api', 'local', 'system'] as const;
+const PROVIDER_ORDER = ['claude', 'codex', 'copilot', 'agy', 'groq', 'api', 'local', 'system'] as const;
 type ProviderKey = (typeof PROVIDER_ORDER)[number];
 
 const DEFAULT_PROVIDER_COLORS: Record<ProviderKey, string> = {
   claude: '#d97757',
   codex: '#10a37f',
-  gemini: '#4285f4',
   copilot: '#8b5cf6',
   agy: '#ec4899',
   groq: '#f59e0b',
@@ -35,7 +34,6 @@ const DEFAULT_PROVIDER_COLORS: Record<ProviderKey, string> = {
 const PROVIDER_LABELS: Record<ProviderKey, string> = {
   claude: 'Claude',
   codex: 'Codex',
-  gemini: 'Gemini',
   copilot: 'Copilot',
   agy: 'AGY',
   groq: 'Groq',
@@ -49,7 +47,7 @@ function normalizeProvider(raw?: string | null, containerId?: string | null, nod
   for (const val of candidates) {
     if (val.includes('claude') || val.includes('anthropic')) return 'claude';
     if (val.includes('codex') || val.includes('openai')) return 'codex';
-    if (val.includes('gemini') || val.includes('google')) return 'gemini';
+    if (val.includes('gemini') || val.includes('google')) return 'agy';
     if (val.includes('copilot') || val.includes('github')) return 'copilot';
     if (val.includes('agy') || val.includes('antigravity')) return 'agy';
     if (val.includes('groq')) return 'groq';

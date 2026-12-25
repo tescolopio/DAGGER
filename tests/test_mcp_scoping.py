@@ -17,7 +17,6 @@ from dagger.providers.cli_runners import (
     ClaudeCliRunner,
     CodexCliRunner,
     CopilotCliRunner,
-    GeminiCliRunner,
 )
 from dagger.schema import AgentContainer, KanbanTask, MilestoneTask
 from dagger.skills import MUTATING_CODESCALPEL_MCP_TOOLS, READ_ONLY_CODESCALPEL_MCP_TOOLS
@@ -103,35 +102,11 @@ def test_codex_read_only_sandbox_and_config_overrides():
     assert rw[rw.index("--sandbox") + 1] == "workspace-write" and "-c" not in rw
 
 
-def test_gemini_selects_linked_extension_and_plan_mode(tmp_path: Path, monkeypatch):
-    monkeypatch.setenv("GEMINI_CLI_HOME", str(tmp_path))
-    runner = GeminiCliRunner()
-    ro_container = _container("gemini", ["read", "search"])
-    # Not linked yet: worker still runs, just without Code Scalpel.
-    args = runner.arguments(ro_container, "p", None, mcp_tools=ALL_TOOLS)
-    assert "-e" not in args and _flag_values(args, "--approval-mode") == ["plan"]
-
-    for name in (mcp.GEMINI_EXTENSION, mcp.GEMINI_READ_ONLY_EXTENSION):
-        (tmp_path / ".gemini" / "extensions" / name).mkdir(parents=True)
-    args = runner.arguments(ro_container, "p", None, mcp_tools=ALL_TOOLS)
-    assert _flag_values(args, "-e") == [mcp.GEMINI_READ_ONLY_EXTENSION]
-    assert _flag_values(args, "--allowed-mcp-server-names") == ["codescalpel"]
-    rw = runner.arguments(_container("gemini", ["read", "write"]), "p", None, mcp_tools=ALL_TOOLS)
-    assert _flag_values(rw, "-e") == [mcp.GEMINI_EXTENSION] and "--approval-mode" not in rw
-
-
-def test_gemini_extension_manifests_scope_tools():
-    root = Path(__file__).resolve().parents[1] / "integrations" / "gemini"
-    ro = json.loads((root / mcp.GEMINI_READ_ONLY_EXTENSION / "gemini-extension.json").read_text())
-    rw = json.loads((root / mcp.GEMINI_EXTENSION / "gemini-extension.json").read_text())
-    assert set(ro["mcpServers"]["codescalpel"]["excludeTools"]) == set(mcp.mutating_suffixes())
-    assert "excludeTools" not in rw["mcpServers"]["codescalpel"]
-
-
-def test_agy_read_only_uses_plan_mode_and_omits_skip_permissions():
+def test_agy_read_only_denies_writes_and_omits_skip_permissions():
     ro = AgyCliRunner().arguments(_container("agy", ["read", "search"]), "p", None, mcp_tools=ALL_TOOLS)
-    assert "--mode" in ro
-    assert "plan" in ro
+    denied = json.loads(_flag_values(ro, "--settings")[0])["permissions"]["deny"]
+    assert {"write_file(*)", "command(*)", "unsandboxed(*)"} <= set(denied)
+    assert {f"mcp(codescalpel/{s})" for s in mcp.mutating_suffixes()} <= set(denied)
     assert "--dangerously-skip-permissions" not in ro
     rw = AgyCliRunner().arguments(_container("agy", ["read", "write"]), "p", None)
     assert "--dangerously-skip-permissions" in rw

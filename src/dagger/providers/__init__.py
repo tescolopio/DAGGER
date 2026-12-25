@@ -2,14 +2,13 @@
 
 from .api_runner import OpenAICompatibleApiRunner
 from .base import BaseProvider, ProviderError, ProviderRateLimitError, ProviderRegistry
-from .cli_runners import AgyCliRunner, ClaudeCliRunner, CodexCliRunner, CopilotCliRunner, GeminiCliRunner
+from .cli_runners import AgyCliRunner, ClaudeCliRunner, CodexCliRunner, CopilotCliRunner
 from .discovery import (
     SERVICE_PROVIDER_BY_ID,
     SERVICE_PROVIDER_METADATA,
     DiscoveryResult,
     discover_provider_models,
     has_copilot_local_auth,
-    has_gemini_subscription_auth,
 )
 
 __all__ = [
@@ -20,7 +19,6 @@ __all__ = [
     "AgyCliRunner",
     "ClaudeCliRunner",
     "CodexCliRunner",
-    "GeminiCliRunner",
     "CopilotCliRunner",
     "OpenAICompatibleApiRunner",
     "DiscoveryResult",
@@ -28,5 +26,4 @@ __all__ = [
     "SERVICE_PROVIDER_BY_ID",
     "discover_provider_models",
     "has_copilot_local_auth",
-    "has_gemini_subscription_auth",
 ]

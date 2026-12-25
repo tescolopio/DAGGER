@@ -39,6 +39,44 @@ def test_host_header_blocks_dns_rebinding(client) -> None:
     assert resp.status_code in (403, 422)
 
 
+def test_api_cookies_are_port_scoped_and_renew_after_backend_restart(tmp_path: Path) -> None:
+    def make_app(name: str):
+        return create_app(
+            db_path=tmp_path / name / "dagger.sqlite3",
+            checkpoint_path=tmp_path / name / "checkpoints.sqlite3",
+            container_dir=tmp_path / name / "containers",
+            project=tmp_path,
+        )
+
+    def browser_headers(port: int):
+        return {
+            "sec-fetch-site": "same-origin",
+            "sec-fetch-mode": "cors",
+            "sec-fetch-dest": "empty",
+            "origin": f"http://127.0.0.1:{port}",
+        }
+
+    with (
+        TestClient(make_app("first"), base_url="http://127.0.0.1:18421") as first,
+        TestClient(make_app("second"), base_url="http://127.0.0.1:18422") as second,
+    ):
+        assert first.get("/api/auth/session", headers=browser_headers(18421)).status_code == 200
+        assert second.get("/api/auth/session", headers=browser_headers(18422)).status_code == 200
+        first.cookies.update(second.cookies)
+        second.cookies.update(first.cookies)
+        assert "dagger_session_18421" in first.cookies
+        assert "dagger_session_18422" in first.cookies
+        assert first.get("/api/tasks").status_code == 200
+        assert second.get("/api/tasks").status_code == 200
+        saved_cookies = first.cookies
+
+    with TestClient(make_app("first"), base_url="http://127.0.0.1:18421", cookies=saved_cookies) as restarted:
+        assert restarted.get("/api/tasks").status_code == 401
+        assert restarted.get("/api/auth/session", headers=browser_headers(18422)).status_code == 401
+        assert restarted.get("/api/auth/session", headers=browser_headers(18421)).status_code == 200
+        assert restarted.get("/api/tasks").status_code == 200
+
+
 def test_csrf_blocks_cross_origin_and_cross_site_mutations(client) -> None:
     tc, _ = client
     resp_origin = tc.post(
@@ -178,7 +216,7 @@ def test_unauthenticated_mutations_return_401_and_session_token_persisted(tmp_pa
         ).status_code == 401
         sess = unauth_client.get("/api/auth/session", headers=browser_headers)
         assert sess.status_code == 200
-        assert "dagger_session" in sess.cookies
+        assert "dagger_session_80" in sess.cookies
         assert unauth_client.get("/api/tasks").status_code == 200
         cross_origin_mutation = unauth_client.post(
             "/api/tasks",

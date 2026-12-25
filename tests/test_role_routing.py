@@ -114,7 +114,7 @@ async def test_dispatch_preserves_tools_and_does_not_mutate_seed(
     db, tmp_path, role, tools
 ):
     source = AgentContainer(
-        name="source", role=role, provider="gemini", allowed_tools=tools
+        name="source", role=role, provider="agy", allowed_tools=tools
     )
     target = AgentContainer(name="target", role="worker", provider="codex", active=True)
     await db.upsert_container(target)
@@ -149,7 +149,7 @@ async def test_dispatch_preserves_tools_and_does_not_mutate_seed(
         "assigned",
         tools,
     )
-    assert source.provider == "gemini"
+    assert source.provider == "agy"
 
 
 async def test_search_tool_bypasses_llm_route(db, monkeypatch):

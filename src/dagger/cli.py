@@ -9,8 +9,10 @@ import json
 import os
 import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 import webbrowser
 from pathlib import Path
@@ -352,6 +354,54 @@ def info() -> None:
 
 identity_cli = typer.Typer(help="Manage local human and agent identities.")
 app.add_typer(identity_cli, name="identity")
+
+
+@identity_cli.command("local-trust")
+def identity_local_trust(action: str) -> None:
+    """Enable, disable, or inspect no-login PERSONAL_LOCAL owner access."""
+    project = paths.resolve_project()
+    data = paths.project_state_dir(project)
+    config = data / "local-trust.json"
+    if action == "status":
+        typer.echo("Local trust is configured." if config.exists() else "Local trust is disabled.")
+        return
+    if action == "disable":
+        config.unlink(missing_ok=True)
+        typer.echo("Local trust disabled.")
+        return
+    if action != "enable":
+        raise typer.BadParameter("Choose enable, disable, or status.")
+    if os.environ.get("DAGGER_DEPLOYMENT_PROFILE", "PERSONAL_LOCAL").strip().upper() != "PERSONAL_LOCAL":
+        raise typer.BadParameter("Local trust is available only in PERSONAL_LOCAL.")
+    database = data / "dagger.sqlite3"
+    try:
+        with sqlite3.connect(f"{database.resolve().as_uri()}?mode=ro", uri=True) as conn:
+            owners = conn.execute(
+                "SELECT principal_id FROM identity_principals WHERE kind = 'human' "
+                "AND instance_owner = 1 AND disabled_at IS NULL"
+            ).fetchall()
+    except sqlite3.Error as exc:
+        raise typer.BadParameter(f"Cannot read the existing owner: {exc}") from exc
+    if len(owners) != 1:
+        raise typer.BadParameter("Exactly one active, enrolled instance owner is required.")
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=data, delete=False) as handle:
+        temporary = Path(handle.name)
+        try:
+            json.dump({"owner_id": owners[0][0]}, handle)
+            handle.flush()
+            os.fsync(handle.fileno())
+        except BaseException:
+            temporary.unlink(missing_ok=True)
+            raise
+    try:
+        os.replace(temporary, config)
+    except OSError:
+        temporary.unlink(missing_ok=True)
+        raise
+    typer.echo(
+        "Local trust enabled: local clients can act as the enrolled owner without signing in. "
+        "Project membership and approval controls remain in effect."
+    )
 
 
 @identity_cli.command("enroll-owner")

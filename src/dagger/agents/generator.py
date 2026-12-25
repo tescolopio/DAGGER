@@ -31,13 +31,10 @@ from dagger.providers.discovery import (
     _CLAUDE_CURATED_MODELS,
     _CODEX_CURATED_MODELS,
     _COPILOT_FALLBACK_MODELS,
-    _GEMINI_FALLBACK_MODELS,
     discover_provider_models,
     has_copilot_local_auth,
-    has_gemini_subscription_auth,
     is_auth_output_healthy,
 )
-from dagger.providers.executables import resolve_cli_executable
 from dagger.schema import AgentContainer, AvailableModel, EndpointCapability
 from dagger.vault import get_base_url, get_vault_credential, load_vault_credentials
 
@@ -83,14 +80,13 @@ _COST_RANK_BY_TIER: dict[str, int] = {
 _CLI_BASELINES = {
     "claude": ("claude-sonnet-4-5", 200_000, ["architecture", "reasoning"], ["Requires Claude CLI authentication"]),
     "codex": (DEFAULT_CODEX_MODEL, 128_000, ["coding", "testing"], ["Requires Codex CLI authentication"]),
-    "gemini": ("gemini-2.5-pro", 1_000_000, ["analysis", "review"], ["Requires Gemini CLI authentication"]),
     "copilot": ("gpt-4.1", 128_000, ["coding", "patching"], ["Requires Copilot CLI authentication"]),
     "agy": ("Gemini 4 Hydrogen (Low)", 1_000_000, ["review", "analysis"], ["Requires Antigravity CLI"]),
 }
 _RESEARCH_QUERIES = (
     "recent AI model releases and capabilities",
     "AI model strengths and context window sizes",
-    "claude codex gemini copilot CLI flags and rate limits",
+    "claude codex agy copilot CLI flags and rate limits",
 )
 _SUSPICIOUS_RESEARCH = re.compile(
     r"(?i)(?:ignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions|"
@@ -193,11 +189,6 @@ async def _run_scheduled_generator(key: str) -> None:
         logger.warning("No generator registered for scheduled job %s", key)
         return
     await generator.refresh_catalog()
-
-
-def _has_gemini_auth() -> bool:
-    """Return True when Gemini CLI has valid subscription OAuth/GCA/Vertex credentials."""
-    return has_gemini_subscription_auth()
 
 
 class AgentGenerator:
@@ -311,11 +302,7 @@ class AgentGenerator:
         return is_auth_output_healthy(auth_ok, status)
 
     async def _probe_cli(self, container: AgentContainer) -> EndpointCapability:
-        executable = (
-            resolve_cli_executable("gemini")
-            if container.provider == "gemini"
-            else shutil.which(container.provider)
-        )
+        executable = shutil.which(container.provider)
         version = None
         healthy = False
         if executable:
@@ -324,8 +311,6 @@ class AgentGenerator:
                 version = output.splitlines()[0][:200]
             if container.provider == "agy":
                 healthy = version_ok
-            elif container.provider == "gemini":
-                healthy = version_ok and _has_gemini_auth()
             elif container.provider == "copilot":
                 if version_ok:
                     if has_copilot_local_auth():
@@ -443,7 +428,7 @@ class AgentGenerator:
     async def _discover_cli_via_command_override(self, pid: str) -> DiscoveryResult:
         """Honor unit-test overrides on `self._command` while producing a DiscoveryResult."""
         now = datetime.now(timezone.utc)
-        executable = resolve_cli_executable(pid) if pid == "gemini" else shutil.which(pid)
+        executable = shutil.which(pid)
         if not executable:
             specs_map = {
                 "claude": _CLAUDE_CURATED_MODELS,
@@ -475,8 +460,6 @@ class AgentGenerator:
         healthy = False
         if pid == "agy":
             healthy = version_ok
-        elif pid == "gemini":
-            healthy = version_ok and _has_gemini_auth()
         elif pid == "copilot":
             if version_ok:
                 if has_copilot_local_auth():
@@ -508,7 +491,6 @@ class AgentGenerator:
             catalog_map = {
                 "claude": (_CLAUDE_CURATED_MODELS, "curated"),
                 "codex": (_CODEX_CURATED_MODELS, "curated"),
-                "gemini": (_GEMINI_FALLBACK_MODELS, "fallback"),
                 "copilot": (_COPILOT_FALLBACK_MODELS, "fallback"),
             }
             specs, source = catalog_map[pid]

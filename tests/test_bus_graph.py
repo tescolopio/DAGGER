@@ -322,29 +322,6 @@ def test_agy_cli_runner_arguments_and_parse():
     assert runner.parse("  ok  ", None) == "ok"
 
 
-def test_strict_gemini_auth_gating(tmp_path, monkeypatch):
-    from dagger.agents.generator import _has_gemini_auth
-
-    for var in ("GEMINI_API_KEY", "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_CLOUD_PROJECT", "GOOGLE_GENAI_USE_GCA"):
-        monkeypatch.delenv(var, raising=False)
-    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
-
-    assert _has_gemini_auth() is False
-    gemini_dir = tmp_path / ".gemini"
-    gemini_dir.mkdir()
-    # Stale oauth_creds.json without settings.json must return False.
-    (gemini_dir / "oauth_creds.json").write_text("{}", encoding="utf-8")
-    assert _has_gemini_auth() is False
-
-    (gemini_dir / "settings.json").write_text('{"selectedType": "oauth-personal"}', encoding="utf-8")
-    assert _has_gemini_auth() is True
-
-    monkeypatch.delenv("GOOGLE_GENAI_USE_GCA", raising=False)
-    (gemini_dir / "settings.json").unlink()
-    monkeypatch.setenv("GOOGLE_GENAI_USE_GCA", "true")
-    assert _has_gemini_auth() is True
-
-
 @pytest.mark.asyncio
 async def test_orchestrator_run_provider_falls_back_across_registry():
     from unittest.mock import AsyncMock

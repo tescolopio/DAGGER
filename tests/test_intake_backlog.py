@@ -447,7 +447,7 @@ def test_server_intake_backlog_and_planning_trigger(
 
         # Cross-provider routing parity (authorize metered_api for 'api' provider test)
         client.put("/api/dynamic/policies/project/default", json={"paid_consumption_authorized": True})
-        for pid in ("agy", "claude", "codex", "gemini", "copilot", "groq", "api", "local"):
+        for pid in ("agy", "claude", "codex", "copilot", "groq", "api", "local"):
             r = client.post(
                 f"/api/intake/threads/{thread_id}/messages",
                 json={"content": f"ping {pid}", "provider_id": pid},

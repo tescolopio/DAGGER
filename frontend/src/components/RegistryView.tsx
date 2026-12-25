@@ -1,20 +1,69 @@
 // Keep this module browser-native so the control plane can serve /registry directly.
 let sessionBootstrapped = false
+let sessionRevision = ""
+const sessionRenewal = { pending: false, promise: Promise.resolve() }
+const sessionRevisionKey = 'dagger-api-session-revision'
 
-async function ensureSession() {
-  if (sessionBootstrapped) return
-  const response = await fetch('/api/auth/session', { credentials: 'same-origin' })
-  if (!response.ok) throw new Error(response.statusText || 'Could not authenticate session')
-  sessionBootstrapped = true
+function storedSessionRevision() {
+  try {
+    return localStorage.getItem(sessionRevisionKey) || ""
+  } catch (error) {
+    if (!(error instanceof DOMException) || error.name !== 'SecurityError') throw error
+    console.warn('Session coordination storage is unavailable; using per-tab recovery.')
+    return ""
+  }
+}
+
+async function ensureSession(failedRevision = "") {
+  if (sessionRenewal.pending) return sessionRenewal.promise
+  const previousRevision = failedRevision || storedSessionRevision()
+  if (sessionBootstrapped && (!failedRevision || failedRevision !== (storedSessionRevision() || sessionRevision))) return
+  sessionRenewal.pending = true
+  sessionRenewal.promise = (async () => {
+    try {
+      const renew = async () => {
+        const currentRevision = storedSessionRevision()
+        if (currentRevision && currentRevision !== previousRevision) {
+          sessionRevision = currentRevision
+          sessionBootstrapped = true
+          return
+        }
+        const response = await fetch('/api/auth/session', { credentials: 'same-origin' })
+        if (!response.ok) throw new Error(response.statusText || 'Could not authenticate session')
+        sessionRevision = crypto.randomUUID()
+        try {
+          localStorage.setItem(sessionRevisionKey, sessionRevision)
+        } catch (error) {
+          if (!(error instanceof DOMException) || !['SecurityError', 'QuotaExceededError'].includes(error.name)) throw error
+          console.warn('Session coordination storage is unavailable; using per-tab recovery.')
+        }
+        sessionBootstrapped = true
+      }
+      if (navigator.locks) await navigator.locks.request('dagger-api-session-renewal', renew)
+      else await renew()
+    } catch (error) {
+      sessionBootstrapped = false
+      throw error
+    } finally {
+      sessionRenewal.pending = false
+    }
+  })()
+  return sessionRenewal.promise
 }
 
 async function request(path = "", method = "GET", body = "") {
   await ensureSession()
-  const response = await fetch(path, {
+  const revision = storedSessionRevision() || sessionRevision
+  const send = () => fetch(path, {
     method,
     credentials: 'same-origin',
     ...(body && { headers: { "Content-Type": "application/json" }, body }),
   })
+  let response = await send()
+  if (response.status === 401) {
+    await ensureSession(revision)
+    if (method === 'GET' || method === 'HEAD') response = await send()
+  }
   const data = await response.json()
   if (!response.ok) throw new Error(data.detail || response.statusText)
   return data

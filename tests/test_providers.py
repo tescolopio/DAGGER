@@ -12,12 +12,12 @@ from dagger.providers import (
     ClaudeCliRunner,
     CodexCliRunner,
     CopilotCliRunner,
-    GeminiCliRunner,
     OpenAICompatibleApiRunner,
     ProviderError,
     ProviderRateLimitError,
     ProviderRegistry,
 )
+from dagger.providers.base import cli_timeout_override
 from dagger.schema import AgentContainer, DefinitionOfDone, TaskEnvelope
 
 
@@ -39,7 +39,7 @@ def task():
 
 def test_registry():
     registry = ProviderRegistry()
-    assert all(registry.get(name) for name in ("claude", "codex", "gemini", "copilot", "api"))
+    assert all(registry.get(name) for name in ("claude", "codex", "agy", "copilot", "api"))
     custom = CodexCliRunner()
     registry.register("CUSTOM", custom)
     assert registry.get("custom") is custom
@@ -80,14 +80,11 @@ async def test_registry_supports_legacy_provider_without_usage_context(agent, ta
     ("runner", "expected", "stdout", "removed"),
     [
         (ClaudeCliRunner, ["claude", "-p", "Be concise\n\nExplain", "--output-format", "json", "--allowedTools", "Read,Write", "--permission-mode", "acceptEdits", "--model", "model"], '{"result":"answer"}', ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"]),
-        (GeminiCliRunner, ["gemini", "-p", "Be concise\n\nExplain", "--output-format", "json", "--model", "model"], '{"response":"answer"}', ["GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENAI_USE_VERTEXAI"]),
         (CopilotCliRunner, ["copilot", "-p", "Be concise\n\nExplain", "--silent", "--allow-tool", "write", "--model", "model"], "answer", ["GITHUB_TOKEN", "GH_TOKEN"]),
     ],
 )
 async def test_cli_commands_and_credentials(monkeypatch, agent, task, runner, expected, stdout, removed):
     seen = {}
-    if runner is GeminiCliRunner:
-        monkeypatch.setattr("dagger.providers.cli_runners.resolve_cli_executable", lambda provider: "gemini")
 
     class Process:
         returncode = 0
@@ -509,3 +506,22 @@ async def test_api_rejects_invalid_or_credential_bearing_base_urls(agent, task, 
     with pytest.raises(ProviderError, match="without embedded credentials") as error:
         await OpenAICompatibleApiRunner().run(agent, task)
     assert url not in str(error.value)
+
+
+async def test_cli_timeout_override_applies_to_one_call():
+    runner = ClaudeCliRunner()
+    token = cli_timeout_override.set(600.0)
+    try:
+        assert runner.effective_timeout == 600.0
+    finally:
+        cli_timeout_override.reset(token)
+    assert runner.effective_timeout == 120.0
+
+
+def test_stored_gemini_container_loads_as_agy():
+    container = AgentContainer(
+        name="old", role="developer", provider="gemini", model="gemini-2.5-pro",
+        fallback_providers=["gemini", "agy"],
+    )
+    assert container.provider == "agy"
+    assert container.fallback_providers == ["agy"]

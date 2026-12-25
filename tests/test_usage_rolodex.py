@@ -17,7 +17,7 @@ from dagger.agents.project_manager import ProjectManager
 from dagger.db import DatabaseManager
 from dagger.providers import ProviderRegistry
 from dagger.providers.api_runner import OpenAICompatibleApiRunner
-from dagger.providers.cli_runners import ClaudeCliRunner, CodexCliRunner, CopilotCliRunner, GeminiCliRunner
+from dagger.providers.cli_runners import ClaudeCliRunner, CodexCliRunner, CopilotCliRunner
 from dagger.schema import AgentContainer, DefinitionOfDone, KanbanTask, TaskEnvelope, UsageEvent
 from dagger.server import create_app
 from dagger.vault import get_vault_path, load_vault_credentials, save_provider_credentials
@@ -99,7 +99,6 @@ def test_vault_0o600_isolation_and_cli_env_stripping(tmp_path: Path, monkeypatch
     for provider_name, runner_cls in (
         ("claude", ClaudeCliRunner),
         ("codex", CodexCliRunner),
-        ("gemini", GeminiCliRunner),
         ("copilot", CopilotCliRunner),
     ):
         runner = runner_cls()
@@ -286,7 +285,7 @@ def test_server_provider_status_login_rolodex_downshift_and_usage(
         assert status_resp.status_code == 200
         providers = status_resp.json()["providers"]
         provider_ids = {p["provider_id"] for p in providers}
-        assert {"claude", "codex", "gemini", "copilot", "agy", "groq", "tavily", "local"}.issubset(provider_ids)
+        assert {"claude", "codex", "copilot", "agy", "groq", "tavily", "local"}.issubset(provider_ids)
 
         class _FakeLoginProc:
             returncode = 0
@@ -662,7 +661,7 @@ def test_vault_default_path_and_dotenv_auto_import(tmp_path: Path, monkeypatch: 
     assert stat.S_IMODE(vault_file.stat().st_mode) == 0o600
 
 
-async def test_copilot_gh_auth_fallback_and_gemini_probe(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+async def test_copilot_gh_auth_fallback_probe(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     async with DatabaseManager(tmp_path / "db.sqlite", seed_path=False) as db:
         from dagger.agents.generator import AgentGenerator
 
@@ -693,33 +692,6 @@ async def test_copilot_gh_auth_fallback_and_gemini_probe(tmp_path: Path, monkeyp
         monkeypatch.setattr(gen, "_command", fake_cmd_copilot)
         cap_copilot = await gen._probe_cli(copilot_c)
         assert cap_copilot.healthy is True
-
-        # Gemini: gemini --version succeeds + ~/.gemini/settings.json + oauth_creds.json exist
-        fake_home = tmp_path / "home"
-        (fake_home / ".gemini").mkdir(parents=True)
-        (fake_home / ".gemini" / "settings.json").write_text('{"selectedType": "oauth-personal"}', encoding="utf-8")
-        (fake_home / ".gemini" / "oauth_creds.json").write_text("{}", encoding="utf-8")
-        monkeypatch.setattr(Path, "home", lambda: fake_home)
-
-        gemini_c = AgentContainer(
-            container_id="gemini_cli",
-            name="Gemini",
-            provider="gemini",
-            model="gemini-2.5-pro",
-            role="worker",
-            cost_tier="flat_subscription",
-        )
-
-        async def fake_cmd_gemini(exe: str, *args: str):
-            if args == ("--version",):
-                return True, "gemini 1.0.0"
-            return False, "auth status unsupported"
-
-        monkeypatch.setattr("shutil.which", lambda name: f"/usr/bin/{name}" if name == "gemini" else None)
-        monkeypatch.setattr("dagger.agents.generator.resolve_cli_executable", lambda provider: "/usr/bin/gemini")
-        monkeypatch.setattr(gen, "_command", fake_cmd_gemini)
-        cap_gemini = await gen._probe_cli(gemini_c)
-        assert cap_gemini.healthy is True
 
 
 async def test_strict_readiness_gating_and_runtime_failover(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -1051,9 +1023,10 @@ def test_agy_cli_runner_model_and_effort_normalization():
     ro_args = runner.arguments(ro_container, "audit", None)
     assert ro_args[0:2] == ["agy", "-p"]
     assert "audit" in ro_args[2] and "[HEADLESS DIRECTIVE]" in ro_args[2]
-    assert ro_args[3:] == [
-        "--model", "gemini-4-neon-high", "--disable-slash-commands", "--mode", "plan"
+    assert ro_args[3:7] == [
+        "--model", "gemini-4-neon-high", "--disable-slash-commands", "--settings"
     ]
+    assert "write_file(*)" in ro_args[7] and len(ro_args) == 8
     assert "--dangerously-skip-permissions" not in ro_args
 
     # Swarm container also runs headless single-agent with slash commands disabled and omits --effort.
@@ -1118,9 +1091,9 @@ async def test_orchestrator_excludes_tavily_and_unavailable_discovered_models(tm
             active=True,
         )
         stale_gemini = AgentContainer(
-            container_id="fast_auditor_gemini",
+            container_id="fast_auditor_agy",
             name="Gemini Fast Auditor",
-            provider="gemini",
+            provider="agy",
             model="gemini-3.8-flash",
             role="fast_auditor",
             cost_tier="flat_subscription",
@@ -1129,9 +1102,9 @@ async def test_orchestrator_excludes_tavily_and_unavailable_discovered_models(tm
             active=True,
         )
         valid_gemini = AgentContainer(
-            container_id="repo_auditor_gemini",
+            container_id="repo_auditor_agy",
             name="Gemini Repo Auditor",
-            provider="gemini",
+            provider="agy",
             model="gemini-2.5-pro",
             role="repo_auditor",
             cost_tier="flat_subscription",
@@ -1142,17 +1115,17 @@ async def test_orchestrator_excludes_tavily_and_unavailable_discovered_models(tm
         for c in (tavily_c, stale_gemini, valid_gemini):
             await db.upsert_container(c)
         await db.replace_provider_models(
-            "gemini",
+            "agy",
             [
                 AvailableModel(
-                    provider_id="gemini",
+                    provider_id="agy",
                     model_id="gemini-2.5-pro",
                     available=True,
                     is_llm=True,
                     discovery_source="live",
                 ),
                 AvailableModel(
-                    provider_id="gemini",
+                    provider_id="agy",
                     model_id="gemini-3.5-flash",
                     available=True,
                     is_llm=True,
@@ -1184,7 +1157,7 @@ async def test_orchestrator_excludes_tavily_and_unavailable_discovered_models(tm
             dod=DefinitionOfDone(acceptance_criteria=[], expected_artifacts=[], verification_commands=[]),
         )
         selected = await orch.select(review_ms)
-        assert selected.container_id == "repo_auditor_gemini"
+        assert selected.container_id == "repo_auditor_agy"
 
         # Explicitly requesting tavily_researcher as an LLM worker must fail closed.
         tavily_ms = review_ms.model_copy(update={"assigned_container_id": "tavily_researcher"})
@@ -1206,13 +1179,13 @@ async def test_orchestrator_excludes_tavily_and_unavailable_discovered_models(tm
             task_id="t_fail",
             run_id="r_fail",
             kanban_id="k_fail",
-            container_id="repo_auditor_gemini",
+            container_id="repo_auditor_agy",
             prompt="audit",
             dod=DefinitionOfDone(acceptance_criteria=[], expected_artifacts=[], verification_commands=[]),
         )
         with pytest.raises(RuntimeError, match="primary failed"):
             await orch._run_provider(valid_gemini, env)
-        assert called == ["repo_auditor_gemini"]
+        assert called == ["repo_auditor_agy"]
 
 
 def test_cli_runners_write_vs_read_only_permission_flags(tmp_path):
@@ -1256,8 +1229,7 @@ def test_cli_runners_write_vs_read_only_permission_flags(tmp_path):
     assert "--mode" not in agy_write_args
 
     agy_ro_args = agy.arguments(ro_container, "audit", out)
-    assert "--mode" in agy_ro_args
-    assert "plan" in agy_ro_args
+    assert "command(*)" in agy_ro_args[agy_ro_args.index("--settings") + 1]
     assert "--dangerously-skip-permissions" not in agy_ro_args
 
     codex = CodexCliRunner()
@@ -1491,7 +1463,7 @@ async def test_orchestrator_failover_continues_after_provider_error(tmp_path):
         container_id="coder_fb2",
         name="coder_fb2",
         role="coder",
-        provider="gemini",
+        provider="agy",
         model="gemini-2.5-pro",
         allowed_tools=["read", "write"],
         active=True,
@@ -1620,7 +1592,7 @@ async def test_orchestrator_failover_on_empty_output_and_real_run_provider(tmp_p
             container_id="a_ro_auditor",
             name="RO Auditor",
             role="repo_auditor",
-            provider="gemini",
+            provider="agy",
             model="gemini-4-neon-high",
             cost_tier="flat_subscription",
             allowed_tools=["read", "search"],

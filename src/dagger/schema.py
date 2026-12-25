@@ -1,15 +1,22 @@
 """Strict, shared models for the control plane."""
 
 from datetime import datetime, timezone
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_validator
 
-ProviderType = Literal[
+# The Gemini CLI no longer serves individual accounts; stored records move to Antigravity.
+RETIRED_PROVIDERS = {"gemini": "agy"}
+
+
+def canonical_provider(value: Any) -> Any:
+    return RETIRED_PROVIDERS.get(value, value) if isinstance(value, str) else value
+
+
+ProviderType = Annotated[Literal[
     "claude",
     "codex",
-    "gemini",
     "copilot",
     "agy",
     "api",
@@ -18,7 +25,7 @@ ProviderType = Literal[
     "local",
     "openrouter",
     "groq",
-]
+], BeforeValidator(canonical_provider)]
 Provider = ProviderType
 CostTier = Literal["flat_subscription", "local_free", "metered_api"]
 DiscoverySource = Literal["live", "curated", "fallback", "static"]
@@ -65,6 +72,12 @@ class AgentContainer(StrictModel):
     system_prompt: str = ""
     allowed_tools: list[str] = Field(default_factory=list)
     fallback_providers: list[str] = Field(default_factory=list)
+
+    @field_validator("fallback_providers")
+    @classmethod
+    def _retire_fallbacks(cls, value: list[str]) -> list[str]:
+        return list(dict.fromkeys(canonical_provider(item) for item in value))
+
     strengths: list[str] = Field(default_factory=list)
     cost_tier: CostTier = "flat_subscription"
     max_concurrency: int = Field(default=2, ge=1)

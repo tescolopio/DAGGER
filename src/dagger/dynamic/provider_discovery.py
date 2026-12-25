@@ -303,17 +303,6 @@ class AnthropicClaudeAdapter(_SubscriptionCLIAdapter):
     api_key_env = None
 
 
-class GoogleGeminiAdapter(_SubscriptionCLIAdapter):
-    provider_id = "gemini"
-    display_name = "Google Gemini CLI / AGY"
-    category: ProviderCategory = "subscription_cli"
-    shared_allowance_group = "google_gemini_sub"
-    cli_discovery_id = "gemini"
-    binary_name = "gemini"
-    subscription_type = "google_ai_ultra"
-    api_key_env = None
-
-
 class GitHubCopilotAdapter(_SubscriptionCLIAdapter):
     provider_id = "copilot"
     display_name = "GitHub Copilot CLI"
@@ -851,7 +840,6 @@ class ProviderRegistry:
             for adapter in (
                 OpenAICodexAdapter(),
                 AnthropicClaudeAdapter(),
-                GoogleGeminiAdapter(),
                 GitHubCopilotAdapter(),
                 AgyAdapter(),
                 OllamaAdapter(),

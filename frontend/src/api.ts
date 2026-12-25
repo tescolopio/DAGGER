@@ -74,10 +74,24 @@ function extractErrorMessage(text: string, status: number): string {
 }
 
 let sessionBootstrapped = false;
+let sessionRenewal: Promise<void> | undefined;
+let sessionRevision: string | null = null;
+const SESSION_REVISION_KEY = 'dagger-api-session-revision';
+
+function storedSessionRevision(): string | null {
+  try {
+    return localStorage.getItem(SESSION_REVISION_KEY);
+  } catch (error) {
+    if (!(error instanceof DOMException) || error.name !== 'SecurityError') throw error;
+    console.warn('Session coordination storage is unavailable; using per-tab recovery.');
+    return null;
+  }
+}
 
 export interface LocalIdentityStatus {
   authenticated: boolean;
   owner_enrollment_required: boolean;
+  local_trust_mode?: boolean;
   identity: {
     id: string;
     kind: 'human' | 'agent';
@@ -87,23 +101,48 @@ export interface LocalIdentityStatus {
   } | null;
 }
 
-export async function ensureSession(): Promise<void> {
-  if (sessionBootstrapped) return;
-  const res = await fetch('/api/auth/session', { credentials: 'same-origin' });
-  if (!res.ok) {
-    const text = await res.text();
-    throw new Error(extractErrorMessage(text, res.status));
-  }
-  sessionBootstrapped = true;
+export async function ensureSession(failedRevision?: string | null): Promise<void> {
+  if (sessionRenewal) return sessionRenewal;
+  if (sessionBootstrapped && (failedRevision === undefined
+      || failedRevision !== (storedSessionRevision() ?? sessionRevision))) return;
+  const previousRevision = failedRevision === undefined ? storedSessionRevision() : failedRevision;
+  const renew = async () => {
+    const currentRevision = storedSessionRevision();
+    if (currentRevision !== null && currentRevision !== previousRevision) {
+      sessionRevision = currentRevision;
+      sessionBootstrapped = true;
+      return;
+    }
+    const res = await fetch('/api/auth/session', { credentials: 'same-origin' });
+    if (!res.ok) throw new Error(extractErrorMessage(await res.text(), res.status));
+    sessionRevision = crypto.randomUUID();
+    try {
+      localStorage.setItem(SESSION_REVISION_KEY, sessionRevision);
+    } catch (error) {
+      if (!(error instanceof DOMException) || !['SecurityError', 'QuotaExceededError'].includes(error.name)) throw error;
+      console.warn('Session coordination storage is unavailable; using per-tab recovery.');
+    }
+    sessionBootstrapped = true;
+  };
+  sessionRenewal = (async () => {
+    try {
+      if (navigator.locks) {
+        await navigator.locks.request('dagger-api-session-renewal', renew);
+      } else {
+        await renew();
+      }
+    } catch (error) {
+      sessionBootstrapped = false;
+      throw error;
+    } finally {
+      sessionRenewal = undefined;
+    }
+  })();
+  return sessionRenewal;
 }
 
 export async function identityStatus(): Promise<LocalIdentityStatus> {
-  const response = await fetch('/api/auth/identity', { credentials: 'same-origin' });
-  if (!response.ok) {
-    const text = await response.text();
-    throw new Error(extractErrorMessage(text, response.status));
-  }
-  return response.json() as Promise<LocalIdentityStatus>;
+  return request<LocalIdentityStatus>('/api/auth/identity');
 }
 
 export async function login(username: string, password: string): Promise<LocalIdentityStatus> {
@@ -137,13 +176,27 @@ export async function acceptInvitation(
   return response.json() as Promise<LocalIdentityStatus>;
 }
 
-export async function request<T>(path: string, init?: RequestInit): Promise<T> {
+export async function sessionFetch(path: string, init?: RequestInit): Promise<Response> {
   await ensureSession();
-  const response = await fetch(path, {
+  const revision = storedSessionRevision() ?? sessionRevision;
+  const options: RequestInit = {
     ...init,
     credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json', ...init?.headers },
-  });
+  };
+  let response = await fetch(path, options);
+  if (response.status === 401 && !init?.signal?.aborted
+      && !['/api/auth/login', '/api/auth/accept-invitation'].includes(path)) {
+    await ensureSession(revision);
+    if (['GET', 'HEAD'].includes((init?.method ?? 'GET').toUpperCase())) {
+      response = await fetch(path, options);
+    }
+  }
+  return response;
+}
+
+export async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const response = await sessionFetch(path, init);
   if (!response.ok) {
     const text = await response.text();
     throw new Error(extractErrorMessage(text, response.status));

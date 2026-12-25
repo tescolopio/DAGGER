@@ -17,9 +17,11 @@ from dagger.schema import UsageEvent
 from .base import (
     BaseProvider,
     ProviderError,
+    ProviderInvocationError,
     ProviderRateLimitError,
     _RATE_MARKERS,
     card_log_hook,
+    cli_timeout_override,
     estimate_cost_usd,
     estimate_tokens,
     raise_provider_error,
@@ -59,12 +61,10 @@ def _configure_cli_executable(args: list[str], env: dict[str, str], provider: st
     configured = f"DAGGER_{provider.upper()}_EXECUTABLE" in env
     if executable:
         add_executable_directory(env, executable)
-        if configured or provider == "gemini":
+        if configured:
             args[0] = executable
     elif configured:
         raise ProviderError(f"Configured {provider} executable is invalid")
-    elif provider == "gemini":
-        raise ProviderError("Compatible Gemini CLI executable not found")
 
 
 _CLI_RATE_LIMIT_PATTERNS = (
@@ -167,6 +167,56 @@ def _accepts_mcp_tools(method) -> bool:
     return "mcp_tools" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
+# Keep room for flags, environment, and provider-specific prompt framing.
+# Windows has a smaller total command-line limit than typical Linux per-argument limits.
+INLINE_PROMPT_BYTES = 120 * 1024 if os.name == "posix" else 24 * 1024
+
+
+def requires_stdin_transport(prompt: str) -> bool:
+    return len(prompt.encode("utf-8")) > INLINE_PROMPT_BYTES
+
+
+# agy 1.6.4 accepts longer stdin messages but silently drops everything past roughly 190 KB.
+AGY_MAX_PROMPT_BYTES = 150 * 1024
+
+
+def exceeds_agy_limit(prompt: str) -> bool:
+    return len(prompt.encode("utf-8")) > AGY_MAX_PROMPT_BYTES
+
+
+def _prepare_prompt_transport(
+    provider: str, args: list[str], prompt: str
+) -> tuple[list[str], bytes | None]:
+    """Preserve large prompts via documented CLI stdin paths."""
+    args = list(args)
+    if provider == "agy":
+        # Read-only runs wrap the prompt in directives, so measure what argv would carry.
+        if args[1:2] != ["-p"] or not requires_stdin_transport(args[2]):
+            return args, None
+        if exceeds_agy_limit(args[2]):
+            raise ProviderInvocationError(
+                "Antigravity would truncate a prompt this large; select another provider"
+            )
+        message = json.dumps({"event": "user", "message": {"content": args[2]}})
+        args[1:3] = ["-p=", "--input-format", "stream-json", "--output-format", "stream-json"]
+        return args, (message + "\n").encode("utf-8")
+    if not requires_stdin_transport(prompt):
+        return args, None
+    if provider == "codex" and args[-2:] == ["--", prompt]:
+        args[-1] = "-"
+    elif args[1:3] == ["-p", prompt]:
+        if provider == "copilot":
+            # Copilot ignores piped input if --prompt is also present.
+            del args[1:3]
+        elif provider == "claude":
+            args[2] = "Follow the complete prompt provided on standard input."
+        else:
+            raise ProviderInvocationError(f"{provider} does not support large prompts on stdin")
+    else:
+        raise ProviderInvocationError(f"{provider} does not have a supported large-prompt invocation")
+    return args, prompt.encode("utf-8")
+
+
 class _CliRunner(BaseProvider):
     executable: str
     stripped_env: tuple[str, ...]
@@ -176,6 +226,10 @@ class _CliRunner(BaseProvider):
         if timeout <= 0:
             raise ValueError("timeout must be positive")
         self.timeout = timeout
+
+    @property
+    def effective_timeout(self) -> float:
+        return cli_timeout_override.get() or self.timeout
 
     def arguments(
         self, container, prompt: str, output: Path | None, mcp_tools: list[str] | None = None
@@ -215,11 +269,19 @@ class _CliRunner(BaseProvider):
                         dir=Path.cwd(), prefix=".dagger-codex-", suffix=".txt", delete=False
                     ) as temporary_output:
                         output = Path(temporary_output.name)
+                prompt_input = None
                 try:
                     if _accepts_mcp_tools(self.arguments):
                         args = self.arguments(container, prompt, output, mcp_tools=mcp_tools)
                     else:  # subclasses written before per-run MCP scoping
                         args = self.arguments(container, prompt, output)
+                    args, input_bytes = _prepare_prompt_transport(self.executable, args, prompt)
+                    if input_bytes is not None:
+                        # A private temporary file as stdin avoids pipe deadlocks and
+                        # preserves the existing concurrent stdout/stderr drains.
+                        prompt_input = tempfile.TemporaryFile(mode="w+b")
+                        prompt_input.write(input_bytes)
+                        prompt_input.seek(0)
                     env = os.environ.copy()
                     _configure_cli_executable(args, env, self.executable)
                     for key in _METERED_ENV_KEYS:
@@ -232,7 +294,7 @@ class _CliRunner(BaseProvider):
                     try:
                         process = await asyncio.create_subprocess_exec(
                             *args,
-                            stdin=asyncio.subprocess.DEVNULL,
+                            stdin=prompt_input if prompt_input is not None else asyncio.subprocess.DEVNULL,
                             stdout=asyncio.subprocess.PIPE,
                             stderr=asyncio.subprocess.PIPE,
                             env=env,
@@ -240,14 +302,16 @@ class _CliRunner(BaseProvider):
                             start_new_session=(os.name == "posix"),
                         )
                     except OSError as exc:
-                        raise ProviderError(f"Could not start {self.executable}: {exc}") from exc
+                        raise ProviderInvocationError(
+                            f"Could not start {self.executable}: OS error {exc.errno or getattr(exc, 'winerror', None)}"
+                        ) from exc
                     try:
                         hook = card_log_hook.get()
                         if not (
                             isinstance(getattr(process, "stdout", None), asyncio.StreamReader)
                             or isinstance(getattr(process, "stderr", None), asyncio.StreamReader)
                         ):
-                            stdout, stderr = await asyncio.wait_for(process.communicate(), self.timeout)
+                            stdout, stderr = await asyncio.wait_for(process.communicate(), self.effective_timeout)
                         else:
                             stdout_chunks: list[bytes] = []
                             stderr_chunks: list[bytes] = []
@@ -295,14 +359,14 @@ class _CliRunner(BaseProvider):
                                 )
                                 return b"".join(stdout_chunks), b"".join(stderr_chunks)
 
-                            stdout, stderr = await asyncio.wait_for(_run_and_drain(), self.timeout)
+                            stdout, stderr = await asyncio.wait_for(_run_and_drain(), self.effective_timeout)
                     except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
                         if process.returncode is None:
                             _kill_process_group(process)
                         await process.wait()
                         if isinstance(exc, asyncio.CancelledError):
                             raise
-                        raise ProviderError(f"{self.executable} timed out after {self.timeout:g}s") from exc
+                        raise ProviderError(f"{self.executable} timed out after {self.effective_timeout:g}s") from exc
                     text = stdout.decode(errors="replace").strip()
                     error = stderr.decode(errors="replace").strip()
                     _raise_if_rate_limited(
@@ -317,6 +381,8 @@ class _CliRunner(BaseProvider):
                     success = True
                     return result_text
                 finally:
+                    if prompt_input is not None:
+                        prompt_input.close()
                     if output is not None:
                         output.unlink(missing_ok=True)
         finally:
@@ -404,27 +470,6 @@ class CodexCliRunner(_CliRunner):
         except FileNotFoundError:
             result = ""
         return result or stdout
-
-
-class GeminiCliRunner(_CliRunner):
-    executable = "gemini"
-    stripped_env = ("GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENAI_USE_VERTEXAI")
-
-    def arguments(self, container, prompt, output, mcp_tools=None):
-        args = ["gemini", "-p", prompt, "--output-format", "json"]
-        suffixes, read_only = self.scoped_mcp(container, mcp_tools)
-        # Gemini has no per-run MCP flag (and ignores non-root-owned system settings), so the
-        # server comes from a DAGGER extension linked once by scripts/setup_codescalpel_clis.sh.
-        # The read-only variant excludes the mutating tools at the Gemini level.
-        extension = mcp.gemini_extension_name(read_only)
-        if suffixes and mcp.gemini_extension_installed(extension):
-            args += ["-e", extension, "--allowed-mcp-server-names", mcp.CODESCALPEL_SERVER_NAME]
-        if read_only:
-            args += ["--approval-mode", "plan"]
-        return args + self.model_args(container)
-
-    def parse(self, stdout, output):
-        return _json_result(stdout, "response")
 
 
 class CopilotCliRunner(_CliRunner):
@@ -703,16 +748,33 @@ class AgyCliRunner(_CliRunner):
             effective_prompt = f"{ro_directive}\n\n{prompt}\n\n{ro_directive}"
         model_id = self.normalize_model(container.model)
         args = ["agy", "-p", effective_prompt, "--model", model_id, "--disable-slash-commands"]
-        # agy has no per-run MCP or per-tool flags: Code Scalpel comes from the user-level
+        # agy has no per-run MCP flag: Code Scalpel comes from the user-level
         # `agy mcp add codescalpel ...` registration.
         if not read_only:
             args += ["--dangerously-skip-permissions"]
         else:
-            args += ["--mode", "plan"]
+            # `--mode plan` is ignored when slash commands are disabled, so enforce read-only
+            # with session deny rules. They outrank the user's own allow rules.
+            denied = ["write_file(*)", "command(*)", "unsandboxed(*)"]
+            denied += [f"mcp({mcp.CODESCALPEL_SERVER_NAME}/{s})" for s in mcp.mutating_suffixes()]
+            args += ["--settings", json.dumps({"permissions": {"deny": denied}})]
         return args
 
     def parse(self, stdout, output):
-        return stdout.strip()
+        text = stdout.strip()
+        if not text.startswith('{"event":'):
+            return text
+        for line in reversed(text.splitlines()):
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(event, dict) and event.get("event") == "result":
+                result = event.get("result") or {}
+                if result.get("status") != "SUCCESS":
+                    raise_provider_error(str(result.get("error") or "agy reported a failed result"))
+                return str(result.get("response") or "").strip()
+        raise ProviderError("agy returned a stream without a result event")
 
     async def run(self, container, task, usage_context: dict | None = None):
         on_swarm_post = (usage_context or {}).get("on_swarm_post")
@@ -726,6 +788,10 @@ class AgyCliRunner(_CliRunner):
         ):
             prompt = f"Allowed write paths: {list(task.allowed_write_paths)}\n\n{prompt}"
         args = self.arguments(container, prompt, None)
+        args, input_bytes = _prepare_prompt_transport(self.executable, args, prompt)
+        if input_bytes is not None:
+            # Live swarm posting reads plain text; oversized prompts use the buffered path.
+            return await super().run(container, task, usage_context=usage_context)
         stripped = set(self.stripped_env) | set(_METERED_ENV_KEYS)
         env = {k: v for k, v in os.environ.items() if k not in stripped}
         _configure_cli_executable(args, env, self.executable)
@@ -841,7 +907,7 @@ class AgyCliRunner(_CliRunner):
                         )
                         return stderr_b, rc_val
 
-                    stderr_bytes, rc = await asyncio.wait_for(_stream(), timeout=self.timeout)
+                    stderr_bytes, rc = await asyncio.wait_for(_stream(), timeout=self.effective_timeout)
                 except (asyncio.TimeoutError, asyncio.CancelledError):
                     _kill_process_group(process)
                     await process.wait()
