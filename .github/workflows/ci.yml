@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  clean-install:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      # The private SkillForge submodule is deliberately not fetched: this is what a new user gets.
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - uses: astral-sh/setup-uv@v10.4.2
+      - name: Build the UI
+        run: npm ci && npm run build
+        working-directory: frontend
+      - name: Give tests a git identity
+        run: |
+          git config --global user.name ci
+          git config --global user.email ci@localhost
+      - name: Test
+        run: |
+          uv sync --frozen
+          uv run pytest -q
+      - name: Install the command and check first run
+        run: |
+          uv tool install --editable .
+          mkdir "$RUNNER_TEMP/project" && git -C "$RUNNER_TEMP/project" init -q
+          "$(uv tool dir --bin)/dagger" -C "$RUNNER_TEMP/project" setup --check

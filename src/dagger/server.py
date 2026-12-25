@@ -60,7 +60,7 @@ from dagger.schema import (
 )
 from dagger.providers import ProviderError, ProviderRegistry
 from dagger.providers.cli_runners import AgyCliRunner
-from dagger.providers.base import ProviderInvocationError
+from dagger.providers.base import ProviderInvocationError, describe_failure
 from dagger.project_ai import (
     ProjectAIExecution,
     ProjectAIProviderError,
@@ -2126,6 +2126,7 @@ def create_app(
                         and re.fullmatch(r"[a-z]+ timed out after [0-9.]+s", str(exc))
                         else "provider_failure"
                     )
+                    execution_metadata["failure_detail"] = describe_failure(exc)
                     if isinstance(exc, ProviderInvocationError):
                         execution_metadata["local_invocation_detail"] = str(exc)
                 last_exc = exc
@@ -2161,6 +2162,7 @@ def create_app(
                 metadata.get("generation_method", "unknown"),
                 metadata.get("error_category", "provider_failure"),
                 local_invocation_detail=metadata.get("local_invocation_detail"),
+                failure_detail=metadata.get("failure_detail"),
             ) from exc
         if used_provider != provider_id or used_model != model:
             raise RuntimeError("Provider execution did not match the dynamic assignment")

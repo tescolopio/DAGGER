@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import socket
 import subprocess
+import warnings
 
 import pytest
 import pytest_asyncio
@@ -14,6 +15,15 @@ import pytest_asyncio
 from dagger.db import DatabaseManager
 from dagger.identity import LocalIdentityStore, Principal
 from dagger.providers.discovery import CLI_PROBE_STRIPPED_ENV
+
+# tiktoken downloads its encoding on first use. Fetch it once here, before the
+# per-test network guard, so a clean machine does not fail teardown.
+try:
+    import tiktoken
+
+    tiktoken.get_encoding("cl100k_base")
+except Exception as exc:  # offline or not installed: estimate_tokens has its own fallback
+    warnings.warn(f"tiktoken encoding unavailable: {exc}", stacklevel=1)
 
 _BLOCKED_LOOPBACK_ATTEMPTS = []
 

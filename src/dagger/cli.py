@@ -22,6 +22,7 @@ import uvicorn
 from click.core import ParameterSource
 
 from dagger import paths
+from dagger.providers.executables import resolve_cli_executable
 
 app = typer.Typer(
     help="DAGGER: run it inside a repository to orchestrate agents on that repository.",
@@ -352,6 +353,18 @@ def info() -> None:
     typer.echo(f"ui built:    {(paths.frontend_dist_dir() / 'index.html').is_file()}")
 
 
+def _instance_owners(database: Path) -> list[str]:
+    """Active enrolled instance owners, or none when the project has no database yet."""
+    if not database.is_file():
+        return []
+    with sqlite3.connect(f"{database.resolve().as_uri()}?mode=ro", uri=True) as conn:
+        rows = conn.execute(
+            "SELECT principal_id FROM identity_principals WHERE kind = 'human' "
+            "AND instance_owner = 1 AND disabled_at IS NULL"
+        ).fetchall()
+    return [row[0] for row in rows]
+
+
 identity_cli = typer.Typer(help="Manage local human and agent identities.")
 app.add_typer(identity_cli, name="identity")
 
@@ -375,11 +388,7 @@ def identity_local_trust(action: str) -> None:
         raise typer.BadParameter("Local trust is available only in PERSONAL_LOCAL.")
     database = data / "dagger.sqlite3"
     try:
-        with sqlite3.connect(f"{database.resolve().as_uri()}?mode=ro", uri=True) as conn:
-            owners = conn.execute(
-                "SELECT principal_id FROM identity_principals WHERE kind = 'human' "
-                "AND instance_owner = 1 AND disabled_at IS NULL"
-            ).fetchall()
+        owners = _instance_owners(database)
     except sqlite3.Error as exc:
         raise typer.BadParameter(f"Cannot read the existing owner: {exc}") from exc
     if len(owners) != 1:
@@ -387,7 +396,7 @@ def identity_local_trust(action: str) -> None:
     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=data, delete=False) as handle:
         temporary = Path(handle.name)
         try:
-            json.dump({"owner_id": owners[0][0]}, handle)
+            json.dump({"owner_id": owners[0]}, handle)
             handle.flush()
             os.fsync(handle.fileno())
         except BaseException:
@@ -438,6 +447,71 @@ def identity_enroll_owner() -> None:
         typer.echo(f"Owner enrollment failed: {exc}", err=True)
         raise typer.Exit(1) from exc
     typer.echo(f"Project Owner enrolled: {username} ({principal_id})")
+
+
+_PROVIDER_CLIS = ("claude", "codex", "agy", "copilot")
+
+
+@app.command()
+def setup(
+    check: bool = typer.Option(False, "--check", help="Report what is ready without changing anything."),
+) -> None:
+    """Guided first run: check tools, build the UI, enroll the owner."""
+    missing = [tool for tool in ("git", "uv", "node", "npm") if shutil.which(tool) is None]
+    for tool in ("git", "uv", "node", "npm"):
+        typer.echo(f"{tool:8} {'MISSING' if tool in missing else 'found'}")
+    providers = [name for name in _PROVIDER_CLIS if resolve_cli_executable(name)]
+    for name in _PROVIDER_CLIS:
+        typer.echo(f"{name:8} {'found' if name in providers else 'not installed'}")
+    if not providers:
+        typer.echo("No provider CLI found. Install and sign in to at least one, or run a local model.")
+
+    frontend = paths.install_root() / "frontend"
+    built = (paths.frontend_dist_dir() / "index.html").is_file()
+    typer.echo(f"UI       {'built' if built else 'not built'}")
+
+    project = paths.resolve_project()
+    database = paths.project_state_dir(project) / "dagger.sqlite3"
+    try:
+        enrolled = bool(_instance_owners(database))
+    except sqlite3.Error as exc:
+        typer.echo(f"Cannot read {database}: {exc}", err=True)
+        raise typer.Exit(1) from exc
+    typer.echo(f"project  {project}")
+    typer.echo(f"owner    {'enrolled' if enrolled else 'not enrolled'}")
+
+    if check:
+        raise typer.Exit(1 if missing else 0)
+    if missing:
+        typer.echo(f"Install {', '.join(missing)} and run `dagger setup` again.", err=True)
+        raise typer.Exit(1)
+
+    if not built and typer.confirm("Build the UI now?", default=True):
+        npm = shutil.which("npm")
+        for command in ([npm, "ci"], [npm, "run", "build"]):
+            if subprocess.run(command, cwd=frontend).returncode != 0:
+                typer.echo("UI build failed; see the npm output above.", err=True)
+                raise typer.Exit(1)
+
+    if not enrolled:
+        if not (sys.stdin.isatty() and sys.stdout.isatty()):
+            typer.echo("Run `dagger setup` in an interactive terminal to enroll the owner.", err=True)
+            raise typer.Exit(2)
+        identity_enroll_owner()
+
+    typer.echo(
+        "\nLocal trust skips sign-in. Any local process or agent can then act as you."
+    )
+    config = database.parent / "local-trust.json"
+    if config.exists():
+        typer.echo("Local trust is already enabled.")
+    elif typer.confirm("Enable local trust for this project?", default=False):
+        identity_local_trust("enable")
+
+    typer.echo(
+        "\nNext: run `dagger`, then in Project Overview -> Trusted provider execution select the "
+        "providers you trust. `dagger doctor` checks the installation."
+    )
 
 
 async def _refresh() -> None:

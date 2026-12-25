@@ -27,7 +27,7 @@ from dagger.project_schema import (
     WorkItemType,
 )
 from dagger.project_review import _digest
-from dagger.providers.base import cli_timeout_override, estimate_tokens
+from dagger.providers.base import cli_timeout_override, env_seconds, estimate_tokens
 from dagger.providers.cli_runners import exceeds_agy_limit
 from dagger.schema import StrictModel
 
@@ -189,11 +189,13 @@ class ProjectAIProviderError(RuntimeError):
         category: Literal["provider_http_5xx", "provider_failure", "timeout", "local_invocation", "subscription_auth_unavailable"],
         *,
         local_invocation_detail: str | None = None,
+        failure_detail: str | None = None,
     ) -> None:
         super().__init__(category)
         self.generation_method = generation_method
         self.category = category
         self.local_invocation_detail = local_invocation_detail
+        self.failure_detail = failure_detail
 
 
 class ProjectAIExecutionError(RuntimeError):
@@ -405,7 +407,8 @@ async def execute_project_ai(
     previous_failure_detail = ""
     last_error = "No eligible authorized subscription provider is available"
     cli_timeout = (
-        _DEFAULT_CLI_TIMEOUT_SECONDS if operation == "semantic_review" else _LONG_CLI_TIMEOUT_SECONDS
+        _DEFAULT_CLI_TIMEOUT_SECONDS if operation == "semantic_review"
+        else env_seconds("DAGGER_PROJECT_AI_TIMEOUT_SECONDS", _LONG_CLI_TIMEOUT_SECONDS)
     )
     call_timeout = cli_timeout + _TIMEOUT_GRACE_SECONDS
     estimated_output_tokens = 0
@@ -682,7 +685,8 @@ async def execute_project_ai(
                 if local_invocation else
                 "Structured response validation failed"
                 if isinstance(exc, _InvalidStructuredOutput)
-                else "Provider invocation failed"
+                else "timed out" if isinstance(exc, TimeoutError)
+                else getattr(exc, "failure_detail", None) or "Provider invocation failed"
             )
             last_error = failure_reason
             previous_failure_reason = (

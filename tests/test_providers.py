@@ -17,7 +17,8 @@ from dagger.providers import (
     ProviderRateLimitError,
     ProviderRegistry,
 )
-from dagger.providers.base import cli_timeout_override
+from dagger.providers.base import cli_timeout_override, describe_failure
+from dagger.providers.cli_runners import AgyCliRunner
 from dagger.schema import AgentContainer, DefinitionOfDone, TaskEnvelope
 
 
@@ -525,3 +526,30 @@ def test_stored_gemini_container_loads_as_agy():
     )
     assert container.provider == "agy"
     assert container.fallback_providers == ["agy"]
+
+
+@pytest.mark.parametrize(("error", "summary"), [
+    (ProviderError("gemini exited with status 1: This client is no longer supported"),
+     "this CLI version or account type is no longer supported"),
+    (ProviderError("claude timed out after 600s"), "timed out after 600s"),
+    (ProviderRateLimitError("429 for sk-private"), "rate or usage limit reached"),
+    (ProviderError("codex exited with status 1: 401 Unauthorized"), "sign-in is missing or expired"),
+    (ProviderError("claude exited with status 2: secret prompt text"), "the CLI exited with status 2"),
+    (ProviderError("secret prompt text"), "Provider invocation failed"),
+])
+def test_failure_descriptions_never_repeat_provider_output(error, summary):
+    assert describe_failure(error) == summary
+
+
+def test_cli_timeout_comes_from_environment(monkeypatch):
+    monkeypatch.setenv("DAGGER_CLI_TIMEOUT_SECONDS", "45")
+    assert ClaudeCliRunner().timeout == 45
+    monkeypatch.setenv("DAGGER_CLI_TIMEOUT_SECONDS", "soon")
+    with pytest.raises(ValueError, match="positive number"):
+        ClaudeCliRunner()
+
+
+def test_new_agy_model_id_is_passed_through():
+    assert AgyCliRunner.normalize_model("gemini-helium-high") == "gemini-helium-high"
+    assert AgyCliRunner.normalize_model("gemini-2.5-pro") == "gemini-4-neon-high"
+

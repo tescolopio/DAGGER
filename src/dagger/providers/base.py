@@ -2,6 +2,8 @@
 
 import asyncio
 import inspect
+import os
+import re
 from abc import ABC, abstractmethod
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
@@ -50,6 +52,55 @@ class ProviderRateLimitError(ProviderError):
 
 
 _RATE_MARKERS = ("429", "rate limit", "rate_limit", "quota exceeded", "usage limit", "too many requests")
+
+
+def env_seconds(name: str, default: float) -> float:
+    """Read a positive number of seconds from the environment."""
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        value = 0.0
+    if not 0 < value < float("inf"):
+        raise ValueError(f"{name} must be a positive number of seconds, not {raw!r}")
+    return value
+
+
+# Fixed descriptions only: raw CLI output can echo prompts, paths or credentials.
+_FAILURE_PATTERNS = (
+    (r"no longer supported|unsupportedclient", "this CLI version or account type is no longer supported"),
+    (r"trusted (directory|folder)", "the CLI does not trust this folder"),
+    (r"not logged in|unauthenticated|unauthorized|\b401\b|/login|authentication[ _](failed|error)|(token|session) (has )?expired",
+     "sign-in is missing or expired"),
+    (r"invalid model|model .{0,60}(not recognized|not found|not supported|does not exist)|unknown model",
+     "the CLI rejected the model name"),
+)
+
+
+def describe_failure(exc: BaseException) -> str:
+    """Summarize why a provider call failed without repeating provider output."""
+    if isinstance(exc, ProviderRateLimitError):
+        return "rate or usage limit reached"
+    if isinstance(exc, TimeoutError):
+        return "timed out"
+    message = str(exc).lower()
+    timed_out = re.search(r"timed out after ([0-9.]+)s", message)
+    if timed_out:
+        return f"timed out after {timed_out.group(1)}s"
+    for pattern, description in _FAILURE_PATTERNS:
+        if re.search(pattern, message):
+            return description
+    if "executable" in message and ("not found" in message or "invalid" in message):
+        return "the CLI executable was not found"
+    status = re.search(r"exited with status (-?\d+)", message)
+    if status:
+        return f"the CLI exited with status {status.group(1)}"
+    status = re.search(r"returned http (\d{3})", message)
+    if status:
+        return f"the API returned HTTP {status.group(1)}"
+    return "Provider invocation failed"
 
 
 def raise_provider_error(message: str) -> None:

@@ -22,6 +22,7 @@ from .base import (
     _RATE_MARKERS,
     card_log_hook,
     cli_timeout_override,
+    env_seconds,
     estimate_cost_usd,
     estimate_tokens,
     raise_provider_error,
@@ -221,8 +222,10 @@ class _CliRunner(BaseProvider):
     executable: str
     stripped_env: tuple[str, ...]
 
-    def __init__(self, *, timeout: float = 120.0, max_concurrency: int | None = None, usage_callback=None) -> None:
+    def __init__(self, *, timeout: float | None = None, max_concurrency: int | None = None, usage_callback=None) -> None:
         super().__init__(self.executable, max_concurrency=max_concurrency, usage_callback=usage_callback)
+        if timeout is None:
+            timeout = env_seconds("DAGGER_CLI_TIMEOUT_SECONDS", 120.0)
         if timeout <= 0:
             raise ValueError("timeout must be positive")
         self.timeout = timeout
@@ -507,6 +510,9 @@ def parse_swarm_line(line: str) -> dict[str, Any]:
     return {"seq": seq, "author": author, "tag": tag, "message": text}
 
 
+_NEW_AGY_SLUG = re.compile(r"(gemini|claude|gpt-oss)-[a-z0-9.-]+-(low|medium|high|xhigh)")
+
+
 class AgyCliRunner(_CliRunner):
     """Headless Antigravity CLI runner with /swarm mode and live stdout streaming."""
 
@@ -705,8 +711,14 @@ class AgyCliRunner(_CliRunner):
                 if family is not None:
                     break
 
+        # A tiered ID this table does not know yet is most likely a newer agy model.
+        # agy rejects a wrong one by name, which beats silently running another model.
+        if family is None and explicit_tier is None and _NEW_AGY_SLUG.fullmatch(raw_model):
+            return raw_model
+
         if family is None:
-            lowered = raw_model.lower()
+            # "gemini" contains "mini"; drop the vendor name before looking for size keywords.
+            lowered = raw_model.lower().replace("gemini", "")
             if any(kw in lowered for kw in cls._FAST_TIER_KEYWORDS):
                 family = "gemini-4-hydrogen"
             else:

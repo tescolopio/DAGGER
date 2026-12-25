@@ -35,15 +35,29 @@ Sign in to at least one provider CLI (see [Providers](#providers)), then from
 the project you want agents to work on:
 
 ```sh
-dagger identity enroll-owner   # once, in an interactive terminal
-dagger doctor                  # check the installation
-dagger                         # start and open the UI
+dagger setup            # check tools, build the UI, enroll the owner
+dagger                  # start and open the UI
 ```
 
-In **Project Overview → Trusted provider execution**, discover providers,
-select the ones you trust to run locally and save. To skip sign-in on a
-single-user machine, run `dagger identity local-trust enable`. Any local
-process or agent can then act as the Project Owner.
+`dagger setup` asks before it changes anything, and `dagger setup --check`
+only reports. In **Project Overview → Trusted provider execution**, discover
+providers, select the ones you trust to run locally and save.
+
+Setup offers local trust, which skips sign-in on a single-user machine. Any
+local process or agent can then act as the Project Owner. Change it later with
+`dagger identity local-trust enable|disable`.
+
+### Settings
+
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `DAGGER_CLI_TIMEOUT_SECONDS` | 120 | Limit for one worker CLI call |
+| `DAGGER_PROJECT_AI_TIMEOUT_SECONDS` | 600 | Limit for one discovery or planning call |
+| `DAGGER_<PROVIDER>_EXECUTABLE` | found on `PATH` | Absolute path to a provider CLI |
+
+Semantic review keeps a fixed 120-second limit. To choose models, run
+`dagger roles ROLE PROVIDER MODEL`. A new tiered `agy` model ID, such as one
+ending in `-high`, is passed to `agy` as written.
 
 ### Updating
 
