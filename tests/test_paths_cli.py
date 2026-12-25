@@ -6,6 +6,7 @@ import socket
 import subprocess
 from pathlib import Path
 
+import click
 import pytest
 from fastapi.testclient import TestClient
 from typer.testing import CliRunner
@@ -60,7 +61,8 @@ def test_cli_explains_multi_repository_project_selection(tmp_path: Path) -> None
 
     result = CliRunner().invoke(cli.app, ["-C", str(workspace), "info"])
     assert result.exit_code != 0
-    assert "select one explicitly with --project" in result.output
+    # GitHub Actions forces colour, which splits the option name with escape codes.
+    assert "select one explicitly with --project" in click.unstyle(result.output)
 
 
 def test_state_lives_under_dagger_home_per_project(tmp_path: Path, isolated_dagger_home: Path):
