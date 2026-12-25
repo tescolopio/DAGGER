@@ -150,9 +150,11 @@ loopback unless you add and verify stronger access controls.
 
 ## Development
 
+Install the UI packages first; one test compiles the API client with them.
+
 ```sh
+cd frontend && npm install && npm run build && cd ..
 uv run pytest -v
-cd frontend && npm run build
 ```
 
 ## License
