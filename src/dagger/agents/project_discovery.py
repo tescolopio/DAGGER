@@ -426,6 +426,14 @@ class ProjectDiscoveryEngine:
                     except (OSError, UnicodeDecodeError):
                         warnings.append(f"Skipped non-UTF8 file: {name}")
 
+        # Root documents that are not stack markers, so the marker loop misses them.
+        for name in ("AGENTS.md", "ARCHITECTURE.md", "CONTRIBUTING.md", "SECURITY.md", "CHANGELOG.md"):
+            candidate = root / name
+            if candidate.is_symlink():
+                warnings.append(f"Skipped symlink: {name}")
+            elif candidate.is_file():
+                document_paths.add(candidate)
+
         documentation_dir = root / "docs"
         if documentation_dir.is_dir() and not documentation_dir.is_symlink():
             for current, directories, filenames in os.walk(
@@ -435,12 +443,14 @@ class ProjectDiscoveryEngine:
                 directories[:] = [
                     name
                     for name in directories
-                    if name not in {".git", ".dagger", "node_modules", "build", "dist"}
+                    if name not in {"node_modules", "build", "dist"}
+                    and not name.startswith(".")
                     and not (current_path / name).is_symlink()
                 ]
                 for filename in filenames:
                     candidate = current_path / filename
-                    if candidate.suffix.lower() not in {".md", ".rst", ".txt"}:
+                    # Hidden files are working notes and tool state, not documentation.
+                    if filename.startswith(".") or candidate.suffix.lower() not in {".md", ".rst", ".txt"}:
                         continue
                     if candidate.is_symlink():
                         warnings.append(

@@ -180,7 +180,13 @@ def test_repo_inspection_read_only_and_secret_redaction(tmp_path: Path) -> None:
         pass
 
     engine = ProjectDiscoveryEngine()
+    (repo / "AGENTS.md").write_text("Run the tests before committing.", encoding="utf-8")
+
+    (repo / "docs" / ".audit-notes.md").write_text("PRIVATE_WORKING_NOTE", encoding="utf-8")
+
     res = engine.inspect_existing_repo(str(repo))
+    assert "PRIVATE_WORKING_NOTE" not in str(res)
+    assert "AGENTS.md" in {item["path"] for item in res["documents"]}
     assert "Python (pyproject.toml)" in res["signals"]
     assert "pyproject.toml" in res["scanned_files"]
     documents = {item["path"]: item["content"] for item in res["documents"]}

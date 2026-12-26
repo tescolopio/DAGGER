@@ -840,6 +840,7 @@ def create_project_router(
                 repo_summary = {
                     "signals": inspected.get("signals", []),
                     "scanned_files": inspected.get("scanned_files", [])[:100],
+                    "documents": inspected.get("documents", []),
                     "warnings": inspected.get("warnings", []),
                 }
             context = {
