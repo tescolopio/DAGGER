@@ -4,91 +4,55 @@ DAGGER (Dynamic Agent Graph & Gateway for Execution Routing) is a local-first
 control plane for coordinating specialist agents, a SQLite Kanban board, an
 atomic filesystem blackboard, and a live execution graph.
 
-## Setup
+## Install
 
 You need Git, Python 3.11 or newer, [uv](https://docs.astral.sh/uv/) and
-Node.js 18, 20 or 22+ on Linux, WSL or macOS. Clone the repository:
+Node.js 18, 20 or 22+ on Linux, WSL or macOS.
 
 ```sh
 git clone https://github.com/tescolopio/DAGGER.git
 cd DAGGER
-```
-
-`external/SkillForge` is a private submodule used to maintain the bundled
-skills. The skills are already committed, so DAGGER runs without it; skip
-`--recurse-submodules`.
-
-From the repository root, build the UI and install the `dagger` command:
-
-```sh
 cd frontend && npm install && npm run build && cd ..
 uv tool install --editable .
 ```
 
-The install is editable, so `dagger` always runs this checkout: pull or edit
-the code and the command picks it up (rebuild the UI after frontend changes).
-Remove it with `uv tool uninstall dagger-control-plane`.
+The install is editable, so `dagger` always runs this checkout.
+`external/SkillForge` is a private submodule used to maintain the bundled
+skills. The skills are already committed, so skip `--recurse-submodules`.
 
-### First run
+## Start
 
-Sign in to at least one provider CLI (see [Providers](#providers)), then from
-the project you want agents to work on:
-
-```sh
-dagger setup            # check tools, build the UI, enroll the owner
-dagger                  # start and open the UI
-```
-
-`dagger setup` asks before it changes anything, and `dagger setup --check`
-only reports. In **Project Overview → Trusted provider execution**, discover
-providers, select the ones you trust to run locally and save.
-
-Setup offers local trust, which skips sign-in on a single-user machine. Any
-local process or agent can then act as the Project Owner. Change it later with
-`dagger identity local-trust enable|disable`.
-
-### Settings
-
-| Variable | Default | Effect |
-| --- | --- | --- |
-| `DAGGER_CLI_TIMEOUT_SECONDS` | 120 | Limit for one worker CLI call |
-| `DAGGER_PROJECT_AI_TIMEOUT_SECONDS` | 600 | Limit for one discovery or planning call |
-| `DAGGER_<PROVIDER>_EXECUTABLE` | found on `PATH` | Absolute path to a provider CLI |
-
-Semantic review keeps a fixed 120-second limit. To choose models, run
-`dagger roles ROLE PROVIDER MODEL`. A new tiered `agy` model ID, such as one
-ending in `-high`, is passed to `agy` as written.
-
-### Updating
-
-Update DAGGER in place from any directory (no PyPI release needed):
-
-```sh
-dagger --update                              # pull latest, refresh deps & rebuild UI if changed
-dagger update                                # equivalent subcommand
-dagger update --skip-pull --reinstall        # rebuild/reinstall local checkout without pulling
-dagger update --no-frontend                  # skip rebuilding frontend/dist
-```
-
-For editable git checkouts, `dagger update` checks for a clean branch, runs
-`git pull --ff-only`, refreshes the `uv` editable install when `pyproject.toml`
-or `uv.lock` changes, and rebuilds `frontend/` when UI files change (or
-`dist/` is missing). For non-editable `uv` tool installs, it runs
-`uv tool upgrade dagger-control-plane`. Restart any running `dagger` server
-afterwards to pick up the updated version.
-
-## Usage
-
-Run `dagger` inside the repository you want agents to work on, the same way
-you would start `claude` or `agy`:
+Sign in to at least one provider CLI (see [Providers](#providers)), then run
+these in the project you want agents to work on:
 
 ```sh
 cd ~/code/my-project
-dagger                 # start DAGGER for this repo and open the UI
-dagger run "goal"      # start a goal without the UI
-dagger info            # show the project and where its state lives
-dagger -C ../other     # work on another repo without changing directory
+dagger setup            # first time: check tools, build the UI, enroll the owner
+dagger                  # start DAGGER and open the UI
 ```
+
+In **Project Overview → Trusted provider execution**, discover providers, select
+the ones you trust to run locally and save.
+
+Setup offers local trust, which skips sign-in on a single-user machine. Any
+local process or agent can then act as the Project Owner. Turn it off with
+`dagger identity local-trust disable`.
+
+## Everyday commands
+
+| Command | What it does |
+| --- | --- |
+| `dagger` | Start DAGGER for this repository and open the UI |
+| `dagger --no-browser` | Start without opening a browser |
+| `dagger setup --check` | Report what is ready, without changing anything |
+| `dagger info` | Show the project and where its state lives |
+| `dagger doctor` | Run health checks |
+| `dagger update` | Update DAGGER; restart the server afterwards |
+| `dagger --help` | List all commands |
+
+**[HOWTO](docs/HOWTO.md)** covers every command, option and setting.
+
+## How it works with your project
 
 - **Project:** the git root of the current directory (or `-C <path>`).
 - **State:** the board, run history, checkpoints and file bus live in
@@ -103,9 +67,6 @@ dagger -C ../other     # work on another repo without changing directory
 - **Server:** loopback only, on port 8420, or the next free port when
   another project's DAGGER holds it. `--port`, `--host` and `--no-browser`
   are available; `dagger serve` starts the server without opening a browser.
-
-Override locations with `DAGGER_HOME` (default `~/.dagger`),
-`DAGGER_DATA_DIR` (one project's state) and `DAGGER_CONTAINERS_DIR`.
 
 ## Providers
 
@@ -141,7 +102,7 @@ it off.
 | `claude` | `--mcp-config` + `--strict-mcp-config` per run | `--disallowedTools` |
 | `copilot` | `--additional-mcp-config` per run | `--deny-tool` |
 | `codex` | `-c mcp_servers.codescalpel.*` per run | `--sandbox read-only` |
-| `agy` | user-level `agy mcp add` | `--mode plan` |
+| `agy` | user-level `agy mcp add` | deny rules in `--settings` |
 
 agy can't receive an MCP server per run, so register Code Scalpel once with
 `./scripts/setup_codescalpel_clis.sh`. Code Scalpel creates a `.code-scalpel/`

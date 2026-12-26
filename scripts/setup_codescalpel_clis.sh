@@ -2,7 +2,7 @@
 # One-time, user-level Code Scalpel registration for CLIs that cannot receive an MCP
 # server per run. Claude, Copilot and Codex get it injected by DAGGER on every run.
 #
-#   agy:    registers the server globally; read-only agy workers run in --mode plan.
+#   agy:    registers the server globally; read-only agy workers get deny rules.
 #
 # Idempotent. Undo with:
 #   agy mcp remove codescalpel
