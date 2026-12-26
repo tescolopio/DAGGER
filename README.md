@@ -27,22 +27,25 @@ these in the project you want agents to work on:
 
 ```sh
 cd ~/code/my-project
-dagger setup            # first time: check tools, build the UI, enroll the owner
+dagger setup            # first time: check tools and build the UI
 dagger                  # start DAGGER and open the UI
+dagger chat             # or work entirely in the terminal
 ```
 
 In **Project Overview → Trusted provider execution**, discover providers, select
 the ones you trust to run locally and save.
 
-Setup offers local trust, which skips sign-in on a single-user machine. Any
-local process or agent can then act as the Project Owner. Turn it off with
-`dagger identity local-trust disable`.
+There is no account to create and no sign-in: on first start DAGGER makes a
+local owner and trusts this machine. Any process running as you, including the
+agents, can then approve plans and authorize development. See
+[Sign-in](docs/HOWTO.md#sign-in-and-local-trust) to require a passphrase.
 
 ## Everyday commands
 
 | Command | What it does |
 | --- | --- |
 | `dagger` | Start DAGGER for this repository and open the UI |
+| `dagger chat` | Answer questions, approve plans and run tasks in the terminal |
 | `dagger --no-browser` | Start without opening a browser |
 | `dagger setup --check` | Report what is ready, without changing anything |
 | `dagger info` | Show the project and where its state lives |
@@ -115,8 +118,9 @@ Because agy silently truncates very long prompts, DAGGER sends it at most
 ## Security
 
 DAGGER is intended for a trusted local machine. It provides project-scoped
-local human and agent identities; the first Project Owner must enroll
-interactively. It does not provide external identity, MFA, or enterprise
+local human and agent identities. In the default `PERSONAL_LOCAL` profile no
+sign-in is required, so any local process can act as the Project Owner; in
+`HIGH_ASSURANCE` the owner must enroll interactively. It does not provide external identity, MFA, or enterprise
 administration. Subscription and local providers run with the local user's
 permissions, and verification commands generated in a plan run automatically
 before final human approval; neither is an OS sandbox. Explicitly trust each

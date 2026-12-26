@@ -10,6 +10,7 @@ command, to see the same options from your installed copy.
 | --- | --- |
 | [`dagger`](#start-dagger) | Start DAGGER for the current repository and open the UI |
 | [`dagger setup`](#set-up-a-project) | Guided first run |
+| [`dagger chat`](#work-in-the-terminal) | Questions, plan, approval and tasks without the UI |
 | [`dagger serve`](#start-dagger) | Start the server without opening a browser |
 | [`dagger standalone`](#work-with-several-repositories) | Serve several saved repositories from one server |
 | [`dagger workspace list`](#work-with-several-repositories) | List saved repositories |
@@ -21,7 +22,7 @@ command, to see the same options from your installed copy.
 | [`dagger discover`](#providers-models-and-agents) | Probe one provider and save its models |
 | [`dagger roles`](#providers-models-and-agents) | Show or set the model for each role |
 | [`dagger refresh`](#providers-models-and-agents) | Refresh the agent and capability catalog |
-| [`dagger identity enroll-owner`](#sign-in-and-local-trust) | Enroll the first Project Owner |
+| [`dagger identity enroll-owner`](#sign-in-and-local-trust) | Optional: add a username and passphrase |
 | [`dagger identity local-trust`](#sign-in-and-local-trust) | Turn no-login access on or off |
 | [`dagger update`](#update-or-remove-dagger) | Update DAGGER |
 
@@ -41,7 +42,7 @@ dagger -C ~/code/my-project doctor
 ## Set up a project
 
 ```sh
-dagger setup            # check tools, build the UI, enroll the owner
+dagger setup            # check tools and build the UI
 dagger setup --check    # report only; change nothing
 ```
 
@@ -62,6 +63,34 @@ The server listens on `127.0.0.1` port 8420. Plain `dagger` takes the next free
 port if 8420 is busy; `dagger serve` does not. Both accept `--host`, but leave
 it on loopback unless you have added your own access controls. Options for
 `serve` go after `serve`. Press Ctrl+C to stop the server.
+
+## Work in the terminal
+
+```sh
+cd ~/code/my-project
+dagger chat
+```
+
+`dagger chat` takes a project from setup to running tasks without the UI, and
+works over SSH and in WSL. It asks you to trust providers, asks the discovery
+questions, shows the plan and its independent review, then publishes,
+authorizes, starts tasks and shows finished work for your approval.
+
+- **Answering:** type an answer or option numbers. Enter accepts a
+  recommendation. `:skip` defers, `:unknown` says you don't know, `:delegate`
+  lets the AI propose.
+- **Leaving:** `:q` or Ctrl+C. Progress is saved; run `dagger chat` again.
+- **Approving:** approve, authorize, reject and provider trust need the word
+  typed out, so the command needs an interactive terminal.
+- **Server:** it joins a running `dagger` or `dagger serve` for the project.
+  Otherwise it runs its own until you leave, which interrupts running tasks
+  (they are recovered on the next start). For long runs over SSH, use `tmux`,
+  or start `dagger serve` first.
+
+The UI and the chat share the same project, so you can switch between them.
+Manual-mode projects, backlog editing, sprints and change requests are only in
+the UI. To open the UI from another computer, forward the port:
+`ssh -L 8420:127.0.0.1:8420 <host>`, then browse to `http://127.0.0.1:8420`.
 
 ## Work with several repositories
 
@@ -119,16 +148,22 @@ provider execution** in the UI and select it.
 
 ## Sign-in and local trust
 
+In the default `PERSONAL_LOCAL` profile there is nothing to set up: on first
+start DAGGER creates a local owner with no passphrase and turns local trust on.
+**Any process running as you, including the agents DAGGER launches, can then
+act as the Project Owner, including approving plans and authorizing
+development.** To require sign-in:
+
 ```sh
-dagger identity enroll-owner           # interactive; first Project Owner
+dagger identity enroll-owner           # interactive; choose a username and passphrase
+dagger identity local-trust disable    # require sign-in from now on
 dagger identity local-trust status
-dagger identity local-trust enable     # no sign-in on this machine
-dagger identity local-trust disable    # require sign-in again
+dagger identity local-trust enable     # back to no sign-in
 ```
 
-With local trust on, any local process or agent can act as the Project Owner,
-including approving plans. See the
-[quickstart](project-lifecycle/PERSONAL-LOCAL-QUICKSTART.md#optional-trusted-local-access).
+`disable` is refused until a passphrase exists, so you can't lock yourself out.
+`HIGH_ASSURANCE` deployments create no automatic owner; run `enroll-owner`
+first.
 
 ## Update or remove DAGGER
 

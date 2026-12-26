@@ -117,44 +117,26 @@ subcommand. Sprint pause/resume actions are in the Sprints UI. The
 `dagger run "<goal>" --task-id <id>` option executes an existing authorized
 task; it is not a checkpoint-resume command.
 
-## Owner enrollment
+## Sign-in (optional)
 
-The first Project Owner must enroll explicitly in an interactive terminal for
-the selected project:
+No enrollment is needed. On first start in `PERSONAL_LOCAL`, DAGGER creates a
+local owner with no passphrase and enables local trust. Local clients can act
+as that owner, including approving plans and authorizing execution, and so can
+local agents running as your user: nothing stops an agent from authorizing its
+own work. The UI displays a warning while local trust is active. Activity is
+attributed to the owner, not proof that a human initiated it.
+
+To require sign-in, set a passphrase in an interactive terminal and then turn
+local trust off:
 
 ```sh
 cd /path/to/existing-repository
 dagger identity enroll-owner
+dagger identity local-trust disable
 ```
 
-Use a unique passphrase. Do not enroll an actual owner automatically during
-testing. DAGGER's local identity is not enterprise SSO or proof of a person's
-identity outside this local application.
-
-### Optional trusted local access
-
-For a trusted single-user machine, you can opt out of DAGGER's sign-in for
-this workspace after enrolling an owner:
-
-```sh
-dagger --project /path/to/existing-repository identity local-trust enable
-dagger --project /path/to/existing-repository identity local-trust status
-```
-
-The setting persists across restarts. Local clients can act as the enrolled
-owner without a password, including approving plans and authorizing execution.
-Local agents running as your user can also impersonate that owner, so this mode
-does not prevent an agent from authorizing its own work. Use it only if you
-accept that limitation and trust local users and processes. Activity is
-attributed to the owner, not proof that a human initiated it. It applies only to
-`PERSONAL_LOCAL`; project membership and explicit approval actions still apply.
-The UI displays a warning while it is active.
-
-Restore sign-in with:
-
-```sh
-dagger --project /path/to/existing-repository identity local-trust disable
-```
+DAGGER's local identity is not enterprise SSO or proof of a person's identity
+outside this local application.
 
 ### Background API session recovery
 

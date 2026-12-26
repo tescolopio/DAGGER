@@ -34,7 +34,7 @@ from pydantic import BaseModel, Field, ValidationError
 from watchfiles import awatch
 
 from .server_project import create_project_router
-from .identity import LocalIdentityStore, Principal
+from .identity import LocalIdentityStore, Principal, write_local_trust
 from dagger import paths
 from dagger.dynamic.governance import redact_secrets
 from dagger.workspaces import Workspace, WorkspaceStore
@@ -523,6 +523,7 @@ def create_app(
     container_dir: str | Path | None = None,
     project: str | Path | None = None,
     include_bundled_containers: bool = False,
+    auto_local_owner: bool = False,
 ) -> FastAPI:
     """Create an app, optionally overriding storage paths for an isolated instance.
 
@@ -719,6 +720,15 @@ def create_app(
                 generator.start()
                 app.state.db = db
                 app.state.identity_store = LocalIdentityStore(db)
+                if auto_local_owner and deployment_profile == "PERSONAL_LOCAL":
+                    # Only when no owner exists, so disabling local trust later sticks.
+                    owner = await app.state.identity_store.provision_local_owner()
+                    if owner is not None:
+                        for existing in await db.projects.list_projects():
+                            await app.state.identity_store.attach_existing_project_owner(
+                                existing.project_id, owner
+                            )
+                        write_local_trust(data_path, owner.principal_id)
                 app.state.workspace_root = project_root
                 app.state.skill_roots = skill_roots
                 app.state.data_path = data_path
@@ -3280,6 +3290,7 @@ def create_standalone_app(project: str | Path | None = None, *, generator_factor
                 child = create_app(
                     data / "dagger.sqlite3", project=workspace.path, container_dir=data / "containers",
                     generator_factory=generator_factory, include_bundled_containers=True,
+                    auto_local_owner=True,
                 )
                 child.state.api_auth_token = service.state.api_auth_token
                 await service.state.stack.enter_async_context(child.router.lifespan_context(child))
@@ -3690,4 +3701,4 @@ def _register_dynamic_routes(app: FastAPI) -> None:
         return {"events": [e.model_dump(mode="json") for e in events]}
 
 
-app = create_app()
+app = create_app(auto_local_owner=True)

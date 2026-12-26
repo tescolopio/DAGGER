@@ -1,7 +1,9 @@
 import pytest
+from fastapi.testclient import TestClient
 
 from dagger.db import DatabaseManager
 from dagger.identity import LocalIdentityStore
+from dagger.server import create_app
 
 
 @pytest.mark.asyncio
@@ -83,3 +85,62 @@ async def test_human_invitation_sets_credentials_once_and_grants_only_its_projec
         assert await identities.accept_human_invitation(
             invitation, "another sufficiently long passphrase"
         ) is None
+
+
+@pytest.mark.asyncio
+async def test_local_owner_needs_no_enrollment_and_can_be_claimed_later():
+    async with DatabaseManager(":memory:", seed_path=False) as db:
+        identities = LocalIdentityStore(db)
+        local = await identities.provision_local_owner()
+        assert local is not None and local.instance_owner
+        assert not await identities.owner_enrollment_required()
+        assert await identities.provision_local_owner() is None
+        await identities.attach_new_project_owner("project-a", local)
+
+        claimed = await identities.enroll_first_owner(
+            "owner", "Test Owner", "a sufficiently long passphrase"
+        )
+        assert claimed.principal_id == local.principal_id
+        session = await identities.login("owner", "a sufficiently long passphrase")
+        assert session is not None
+        assert await identities.authorize(session[1], "project-a", "governance")
+        with pytest.raises(ValueError, match="already enrolled"):
+            await identities.enroll_first_owner(
+                "second", "Second", "another sufficiently long passphrase"
+            )
+
+
+@pytest.mark.parametrize(("profile", "trusted"), [("PERSONAL_LOCAL", True), ("HIGH_ASSURANCE", False)])
+def test_first_start_needs_no_enrollment_only_on_a_personal_machine(
+    tmp_path, monkeypatch, profile, trusted
+):
+    monkeypatch.setenv("DAGGER_DEPLOYMENT_PROFILE", profile)
+
+    class Generator:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def refresh_catalog(self):
+            return []
+
+        def start(self):
+            pass
+
+        async def aclose(self):
+            pass
+
+    app = create_app(
+        db_path=tmp_path / "auto.db",
+        checkpoint_path=tmp_path / "ckpt.db",
+        container_dir=tmp_path / "containers",
+        generator_factory=Generator,
+        project=tmp_path,
+        auto_local_owner=True,
+    )
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+        client.headers["Authorization"] = f"Bearer {app.state.api_auth_token}"
+        identity = client.get("/api/auth/identity").json()
+        assert identity["authenticated"] is trusted
+        assert identity["local_trust_mode"] is trusted
+        assert identity["owner_enrollment_required"] is not trusted
+    assert (tmp_path / "local-trust.json").exists() is trusted

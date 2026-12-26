@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import tempfile
+import os
+import json
 import hmac
 import re
 import secrets
 from dataclasses import dataclass
+from pathlib import Path
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 from uuid import uuid4
@@ -71,6 +75,24 @@ def _principal_from_row(row: Any) -> Principal:
     )
 
 
+def write_local_trust(data_dir: Path, owner_id: str) -> None:
+    """Atomically record the owner that local clients act as without signing in."""
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=data_dir, delete=False) as handle:
+        temporary = Path(handle.name)
+        try:
+            json.dump({"owner_id": owner_id}, handle)
+            handle.flush()
+            os.fsync(handle.fileno())
+        except BaseException:
+            temporary.unlink(missing_ok=True)
+            raise
+    try:
+        os.replace(temporary, data_dir / "local-trust.json")
+    except OSError:
+        temporary.unlink(missing_ok=True)
+        raise
+
+
 class LocalIdentityStore:
     def __init__(self, db: Any) -> None:
         self.db = db
@@ -98,6 +120,43 @@ class LocalIdentityStore:
             return None
         return _principal_from_row(rows[0])
 
+    async def provision_local_owner(self) -> Principal | None:
+        """Create a passwordless owner when none exists, so a personal machine needs no enrollment.
+
+        It cannot sign in; it is reachable only through local trust until
+        `enroll_first_owner` gives it a username and passphrase.
+        """
+        principal_id = str(uuid4())
+        now = datetime.now(timezone.utc).isoformat()
+        conn = await self._conn()
+        async with self.db._lock:
+            await conn.execute("BEGIN IMMEDIATE")
+            try:
+                cursor = await conn.execute(
+                    "SELECT 1 FROM identity_principals WHERE kind = 'human' "
+                    "AND instance_owner = 1 AND disabled_at IS NULL LIMIT 1"
+                )
+                if await cursor.fetchone():
+                    await conn.rollback()
+                    return None
+                await conn.execute(
+                    "INSERT INTO identity_principals "
+                    "(principal_id, kind, username, display_name, password_digest, instance_owner, created_at) "
+                    "VALUES (?, 'human', NULL, 'Local Owner', NULL, 1, ?)",
+                    (principal_id, now),
+                )
+                await conn.execute(
+                    "INSERT INTO identity_audit_events "
+                    "(event_id, actor_id, event_type, subject_id, created_at, details) "
+                    "VALUES (?, ?, 'LOCAL_OWNER_PROVISIONED', ?, ?, '{}')",
+                    (str(uuid4()), principal_id, principal_id, now),
+                )
+                await conn.commit()
+            except BaseException:
+                await conn.rollback()
+                raise
+        return Principal(principal_id, "human", "Local Owner", None, True)
+
     async def enroll_first_owner(
         self, username: str, display_name: str, password: str
     ) -> Principal:
@@ -114,21 +173,31 @@ class LocalIdentityStore:
             await conn.execute("BEGIN IMMEDIATE")
             try:
                 cursor = await conn.execute(
-                    "SELECT 1 FROM identity_principals WHERE kind = 'human' "
+                    "SELECT principal_id, password_digest FROM identity_principals WHERE kind = 'human' "
                     "AND instance_owner = 1 AND disabled_at IS NULL LIMIT 1"
                 )
-                if await cursor.fetchone():
+                existing = await cursor.fetchone()
+                if existing and existing[1]:
                     raise ValueError("A Project Owner is already enrolled")
-                principal_id = str(uuid4())
-                await conn.execute(
-                    "INSERT INTO identity_principals "
-                    "(principal_id, kind, username, display_name, password_digest, instance_owner, created_at) "
-                    "VALUES (?, 'human', ?, ?, ?, 1, ?)",
-                    (
-                        principal_id, username, display_name.strip(),
-                        password_digest, datetime.now(timezone.utc).isoformat(),
-                    ),
-                )
+                if existing:
+                    # Claim the automatic local owner, keeping its project memberships.
+                    principal_id = existing[0]
+                    await conn.execute(
+                        "UPDATE identity_principals SET username = ?, display_name = ?, "
+                        "password_digest = ? WHERE principal_id = ?",
+                        (username, display_name.strip(), password_digest, principal_id),
+                    )
+                else:
+                    principal_id = str(uuid4())
+                    await conn.execute(
+                        "INSERT INTO identity_principals "
+                        "(principal_id, kind, username, display_name, password_digest, instance_owner, created_at) "
+                        "VALUES (?, 'human', ?, ?, ?, 1, ?)",
+                        (
+                            principal_id, username, display_name.strip(),
+                            password_digest, datetime.now(timezone.utc).isoformat(),
+                        ),
+                    )
                 await conn.execute(
                     "INSERT INTO identity_audit_events "
                     "(event_id, actor_id, event_type, subject_id, created_at, details) "

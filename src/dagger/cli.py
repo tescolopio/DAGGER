@@ -12,7 +12,6 @@ import socket
 import sqlite3
 import subprocess
 import sys
-import tempfile
 import threading
 import webbrowser
 from pathlib import Path
@@ -22,6 +21,8 @@ import uvicorn
 from click.core import ParameterSource
 
 from dagger import paths
+from dagger.chat import ChatError, run_chat, server_record
+from dagger.identity import write_local_trust
 from dagger.providers.executables import resolve_cli_executable
 
 app = typer.Typer(
@@ -75,7 +76,12 @@ def _launch(project: Path, host: str, port: int, open_browser: bool) -> None:
         typer.echo(f"        api:     {url}  (UI not built: run `npm run build` in {paths.install_root() / 'frontend'})")
     if open_browser and ui_built:
         threading.Timer(1.5, lambda: webbrowser.open(url)).start()
-    uvicorn.run("dagger.server:app", host=host, port=port)
+    _serve(project, host, port)
+
+
+def _serve(project: Path, host: str, port: int) -> None:
+    with server_record(paths.project_state_dir(project), port):
+        uvicorn.run("dagger.server:app", host=host, port=port)
 
 
 def _run_step(cmd: list[str], *, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
@@ -339,7 +345,28 @@ def serve(
     port: int = typer.Option(_DEFAULT_PORT, min=1, max=65535, help="HTTP port."),
 ) -> None:
     """Start the HTTP and WebSocket server without opening a browser."""
-    uvicorn.run("dagger.server:app", host=host, port=port)
+    _serve(paths.resolve_project(), host, port)
+
+
+@app.command()
+def chat() -> None:
+    """Work through a project in the terminal: questions, plan, approval and runs."""
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        typer.echo("`dagger chat` needs an interactive terminal.", err=True)
+        raise typer.Exit(2)
+    try:
+        run_chat(
+            paths.resolve_project(),
+            lambda: _pick_port("127.0.0.1", _DEFAULT_PORT, False),
+            ask=lambda text: typer.prompt(text, default="", show_default=False),
+            ask_secret=lambda text: typer.prompt(text, hide_input=True),
+            say=typer.echo,
+        )
+    except ChatError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from exc
+    except (KeyboardInterrupt, typer.Abort):
+        typer.echo("\nLeft the chat. Run `dagger chat` to resume.")
 
 
 @app.command()
@@ -365,6 +392,17 @@ def _instance_owners(database: Path) -> list[str]:
     return [row[0] for row in rows]
 
 
+def _passwordless_owner(database: Path) -> bool:
+    """True while the only way in is the automatic local owner's local trust."""
+    if not database.is_file():
+        return False
+    with sqlite3.connect(f"{database.resolve().as_uri()}?mode=ro", uri=True) as conn:
+        return conn.execute(
+            "SELECT 1 FROM identity_principals WHERE kind = 'human' AND instance_owner = 1 "
+            "AND disabled_at IS NULL AND password_digest IS NULL"
+        ).fetchone() is not None
+
+
 identity_cli = typer.Typer(help="Manage local human and agent identities.")
 app.add_typer(identity_cli, name="identity")
 
@@ -379,6 +417,11 @@ def identity_local_trust(action: str) -> None:
         typer.echo("Local trust is configured." if config.exists() else "Local trust is disabled.")
         return
     if action == "disable":
+        if _passwordless_owner(data / "dagger.sqlite3"):
+            raise typer.BadParameter(
+                "The local owner has no passphrase, so this would lock you out. "
+                "Run `dagger identity enroll-owner` first."
+            )
         config.unlink(missing_ok=True)
         typer.echo("Local trust disabled.")
         return
@@ -393,20 +436,7 @@ def identity_local_trust(action: str) -> None:
         raise typer.BadParameter(f"Cannot read the existing owner: {exc}") from exc
     if len(owners) != 1:
         raise typer.BadParameter("Exactly one active, enrolled instance owner is required.")
-    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=data, delete=False) as handle:
-        temporary = Path(handle.name)
-        try:
-            json.dump({"owner_id": owners[0]}, handle)
-            handle.flush()
-            os.fsync(handle.fileno())
-        except BaseException:
-            temporary.unlink(missing_ok=True)
-            raise
-    try:
-        os.replace(temporary, config)
-    except OSError:
-        temporary.unlink(missing_ok=True)
-        raise
+    write_local_trust(data, owners[0])
     typer.echo(
         "Local trust enabled: local clients can act as the enrolled owner without signing in. "
         "Project membership and approval controls remain in effect."
@@ -415,7 +445,7 @@ def identity_local_trust(action: str) -> None:
 
 @identity_cli.command("enroll-owner")
 def identity_enroll_owner() -> None:
-    """Interactively enroll the first human Project Owner for this project."""
+    """Optional: set a username and passphrase so this project can require sign-in."""
     from dagger.db import DatabaseManager
     from dagger.identity import LocalIdentityStore
 
@@ -447,6 +477,8 @@ def identity_enroll_owner() -> None:
         typer.echo(f"Owner enrollment failed: {exc}", err=True)
         raise typer.Exit(1) from exc
     typer.echo(f"Project Owner enrolled: {username} ({principal_id})")
+    if (paths.project_state_dir(project) / "local-trust.json").exists():
+        typer.echo("Local trust is still on. Run `dagger identity local-trust disable` to require sign-in.")
 
 
 _PROVIDER_CLIS = ("claude", "codex", "agy", "copilot")
@@ -456,7 +488,7 @@ _PROVIDER_CLIS = ("claude", "codex", "agy", "copilot")
 def setup(
     check: bool = typer.Option(False, "--check", help="Report what is ready without changing anything."),
 ) -> None:
-    """Guided first run: check tools, build the UI, enroll the owner."""
+    """Guided first run: check tools and build the UI."""
     missing = [tool for tool in ("git", "uv", "node", "npm") if shutil.which(tool) is None]
     for tool in ("git", "uv", "node", "npm"):
         typer.echo(f"{tool:8} {'MISSING' if tool in missing else 'found'}")
@@ -478,7 +510,7 @@ def setup(
         typer.echo(f"Cannot read {database}: {exc}", err=True)
         raise typer.Exit(1) from exc
     typer.echo(f"project  {project}")
-    typer.echo(f"owner    {'enrolled' if enrolled else 'not enrolled'}")
+    typer.echo(f"owner    {'enrolled' if enrolled else 'not enrolled; a local owner is created on first start'}")
 
     if check:
         raise typer.Exit(1 if missing else 0)
@@ -492,21 +524,6 @@ def setup(
             if subprocess.run(command, cwd=frontend).returncode != 0:
                 typer.echo("UI build failed; see the npm output above.", err=True)
                 raise typer.Exit(1)
-
-    if not enrolled:
-        if not (sys.stdin.isatty() and sys.stdout.isatty()):
-            typer.echo("Run `dagger setup` in an interactive terminal to enroll the owner.", err=True)
-            raise typer.Exit(2)
-        identity_enroll_owner()
-
-    typer.echo(
-        "\nLocal trust skips sign-in. Any local process or agent can then act as you."
-    )
-    config = database.parent / "local-trust.json"
-    if config.exists():
-        typer.echo("Local trust is already enabled.")
-    elif typer.confirm("Enable local trust for this project?", default=False):
-        identity_local_trust("enable")
 
     typer.echo(
         "\nNext: run `dagger`, then in Project Overview -> Trusted provider execution select the "
